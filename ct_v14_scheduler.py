@@ -26,12 +26,13 @@ SCHEDULE = Path("data/v14_scheduled_posts.json")
 STATE = Path("data/v14_scheduler.sqlite3")
 ALLOWED = {"instagram", "facebook", "x"}
 REQUIRED_IMAGE_PLATFORMS = {"instagram", "facebook"}
-VIDEO_PLATFORMS = {"instagram_reel", "instagram_story", "facebook_reel", "youtube_short"}
+VIDEO_PLATFORMS = {"instagram_reel", "instagram_story", "facebook_reel", "youtube_short", "youtube_full_episode"}
 VIDEO_SOURCE_PLATFORMS = {
     "instagram_reels": "instagram_reel",
     "instagram_stories": "instagram_story",
     "facebook_reels": "facebook_reel",
     "youtube_shorts": "youtube_short",
+    "youtube_full_episode": "youtube_full_episode",
 }
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -92,16 +93,22 @@ def refresh_hourly_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
             state = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             state = {}
-    for field in ("success_at", "attempted_at"):
-        timestamp = state.get(field)
-        if timestamp:
-            try:
-                previous = datetime.fromisoformat(timestamp)
-                if previous.tzinfo is not None and now - previous < timedelta(hours=1):
-                    status = "already_refreshed_this_hour" if field == "success_at" else "retry_wait"
-                    return {"enabled": True, "status": status}
-            except ValueError:
-                pass
+    success_at = state.get("success_at")
+    if success_at:
+        try:
+            previous = datetime.fromisoformat(success_at).astimezone(IST)
+            if previous.date() == now.date():
+                return {"enabled": True, "status": "already_refreshed_today"}
+        except ValueError:
+            pass
+    attempted_at = state.get("attempted_at")
+    if attempted_at:
+        try:
+            previous = datetime.fromisoformat(attempted_at)
+            if previous.tzinfo is not None and now - previous < timedelta(hours=1):
+                return {"enabled": True, "status": "retry_wait"}
+        except ValueError:
+            pass
 
     marker.parent.mkdir(parents=True, exist_ok=True)
     state["attempted_at"] = now.isoformat()
@@ -112,7 +119,7 @@ def refresh_hourly_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
     try:
         completed = subprocess.run(
             [sys.executable, "ct_v14_social_queue.py", "create-and-prepare",
-             "--limit", "1", "--outdir", outdir,
+             "--limit", "3", "--outdir", outdir,
              "--exclude-scheduled-from", str(schedule_path)],
             check=False, capture_output=True, text=True, timeout=900,
         )
@@ -180,14 +187,58 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
         if platform in ALLOWED and owned_story_url(url):
             grouped.setdefault(url, set()).add(platform)
 
-    last_slot = max(
-        (datetime.fromisoformat(j["scheduled_at"]).astimezone(IST) for j in jobs),
-        default=None,
-    )
-    if last_slot is None:
-        slot = datetime.now(IST) + timedelta(minutes=1)
-    else:
-        slot = _next_hourly_slot(max(last_slot, datetime.now(IST)))
+    # Keep each series on a stable daily release slot; new series use 10:00, 14:00, 18:00 IST.
+    release_times = ("10:00", "14:00", "18:00")
+    preview_path = Path(outdir) / "image_post_preview.json"
+    episode_meta = {}
+    if preview_path.is_file():
+        preview = json.loads(preview_path.read_text(encoding="utf-8"))
+        for rel in preview.get("story_manifests", []):
+            manifest_path = (Path(outdir) / rel).resolve()
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                story = manifest.get("story", {})
+                episode_meta[str(story.get("link") or "")] = {
+                    "series_key": str(story.get("parent_url") or story.get("parent_title")
+                                      or story.get("series_title") or story.get("link") or ""),
+                    "series_title": str(story.get("parent_title") or story.get("series_title")
+                                        or story.get("title") or ""),
+                    "episode_number": story.get("episode_number"),
+                }
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    def next_series_slot(url):
+        meta = episode_meta.get(url, {})
+        key = str(meta.get("series_key") or url)
+        prior = [datetime.fromisoformat(job["scheduled_at"]).astimezone(IST)
+                 for job in jobs if job.get("series_key") == key and job.get("scheduled_at")]
+        now_local = datetime.now(IST)
+        if prior:
+            prior.sort()
+            slot_time = prior[-1].strftime("%H:%M")
+            day = max(now_local.date(), prior[-1].date() + timedelta(days=1))
+            candidate = datetime.fromisoformat(f"{day.isoformat()}T{slot_time}:00+05:30")
+        else:
+            occupied_today = {
+                datetime.fromisoformat(job["scheduled_at"]).astimezone(IST).strftime("%H:%M")
+                for job in jobs
+                if datetime.fromisoformat(job["scheduled_at"]).astimezone(IST).date() == now_local.date()
+            }
+            slot_time = next((value for value in release_times if value not in occupied_today), release_times[0])
+            day = now_local.date()
+            candidate = datetime.fromisoformat(f"{day.isoformat()}T{slot_time}:00+05:30")
+            if candidate <= now_local:
+                future = [value for value in release_times if value > now_local.strftime("%H:%M")]
+                if future:
+                    candidate = datetime.fromisoformat(
+                        f"{day.isoformat()}T{future[0]}:00+05:30")
+                else:
+                    day += timedelta(days=1)
+                    candidate = datetime.fromisoformat(
+                        f"{day.isoformat()}T{release_times[0]}:00+05:30")
+        return candidate, key, meta
+
     added = 0
     story_slots = {}
     for story_url in grouped:
@@ -206,6 +257,7 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
             # Invalid queue items are skipped; there is no manual approval gate.
             continue
 
+        slot, series_key, meta = next_series_slot(story_url)
         new_jobs = []
         for platform in platforms:
             draft = items[platform]
@@ -216,6 +268,9 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
                     "id": job_id,
                     "platform": platform,
                     "story_url": story_url,
+                    "series_key": series_key,
+                    "series_title": meta.get("series_title"),
+                    "episode_number": meta.get("episode_number"),
                     "scheduled_at": slot.isoformat(),
                     "published": False,
                     "source_draft_id": draft["id"],
@@ -226,7 +281,6 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
             existing.update(job["id"] for job in new_jobs)
             added += len(new_jobs)
             story_slots[story_url] = new_jobs[0]["scheduled_at"]
-            slot += timedelta(hours=1)
 
     # Add opted-in video formats for the same old website story.
     for video in queue.get("reel_short_requirements", []):
@@ -243,6 +297,7 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
             "instagram_story": "CT_V14_ENABLE_INSTAGRAM_STORIES",
             "facebook_reel": "CT_V14_ENABLE_FACEBOOK_REELS",
             "youtube_short": "CT_V14_ENABLE_YOUTUBE_SHORTS",
+            "youtube_full_episode": "CT_V14_ENABLE_YOUTUBE_LONG_VIDEO",
         }[platform]
         if os.getenv(enable_flag, "").lower() != "true":
             continue
@@ -261,7 +316,7 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
             matching = next((job for job in jobs
                              if job.get("story_url") == story_url
                              and job.get("platform") in ALLOWED), None)
-            scheduled_at = matching["scheduled_at"] if matching else slot.isoformat()
+            scheduled_at = matching["scheduled_at"] if matching else next_series_slot(story_url)[0].isoformat()
         jobs.append({
             "id": video_job_id, "platform": platform, "story_url": story_url,
             "scheduled_at": scheduled_at, "published": False,

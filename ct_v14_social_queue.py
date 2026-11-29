@@ -197,6 +197,14 @@ def prepare_social_queue(outdir: str | Path = "output/v14/image_posts",
             videos.append({
                 "platform": platform, "story_url": url,
                 "story_title": media.get("story_title") or variants.get("title") or "",
+                "series_title": media.get("series_title") or media.get("story_title") or "",
+                "episode_number": media.get("episode_number"),
+                "youtube_title": (
+                    f"{media.get('series_title') or media.get('story_title') or 'CartoonTamilan'}"
+                    + (f" Episode {media.get('episode_number')}" if media.get("episode_number") else "")
+                    + (": " + str(media.get("story_title")) if media.get("story_title") else "")
+                    + (" | Full Tamil Episode" if platform == "youtube_full_episode" else " #Shorts")
+                )[:100],
                 "cover_image_file": cover["file"] if cover else None,
                 "video_file": video_file,
                 "voice_file": (media.get("youtube_full_episode_voice_file")
@@ -255,7 +263,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Prepare 7-platform image queue, YouTube thumbnail and Reel/Short cover inventory")
     parser.add_argument("command", choices=("prepare", "create-and-prepare", "status"))
-    parser.add_argument("--limit", type=int, default=1,
+    parser.add_argument("--limit", type=int, default=3,
                         help="Used only by create-and-prepare")
     parser.add_argument("--outdir", default="output/v14/image_posts")
     parser.add_argument("--exclude-scheduled-from", default="data/v14_scheduled_posts.json",

@@ -136,14 +136,15 @@ def refresh_hourly_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
         if completed.returncode != 0:
             return {"enabled": True, "status": "generation_failed",
                     "exit_code": completed.returncode,
-                    "error_type": "QueueGenerationError"}
+                    "error_type": "QueueGenerationError",
+                    "queue_result": summary}
         state["success_at"] = now.isoformat()
         state["last_result"] = {
             key: summary.get(key) for key in
             ("status", "skipped_already_scheduled",
              "generated_image_formats", "image_post_queue_count",
              "multimedia_generation", "generated_media_count", "published",
-             "repost_round")
+             "repost_round", "failures", "errors")
             if key in summary
         }
         temp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n",
@@ -430,7 +431,13 @@ def process_due(outdir: str, schedule_path: Path = SCHEDULE,
             db.execute("INSERT INTO jobs VALUES (?,?,?,?)",
                        (job["id"], status, datetime.now(timezone.utc).isoformat(), detail))
             db.commit()
-            results.append({"id": job["id"], "status": status})
+            result_row = {"id": job["id"], "status": status}
+            if status == "needs_reconciliation":
+                if isinstance(result, dict):
+                    result_row["error"] = result.get("error") or result.get("error_type")
+                else:
+                    result_row["error"] = "Publisher returned an invalid result"
+            results.append(result_row)
     finally:
         db.close()
     return {"checked_at": now.isoformat(), "daily_queue": daily_queue,

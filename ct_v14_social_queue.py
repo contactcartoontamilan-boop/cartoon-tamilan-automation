@@ -194,6 +194,23 @@ def prepare_social_queue(outdir: str | Path = "output/v14/image_posts",
                           "youtube_full_episode_file" else
                           "video_with_voice_sha256" if media.get("video_with_voice_file")
                           else "video_sha256")
+            video_status = "mp4_video_required"
+            video_validation_error = None
+            if video_file:
+                try:
+                    candidate = _safe_file(root, video_file)
+                    if candidate.suffix.lower() != ".mp4" or candidate.stat().st_size < 1024:
+                        raise ValueError("Video is not a non-empty MP4")
+                    with candidate.open("rb") as stream:
+                        header = stream.read(12)
+                    if len(header) < 12 or header[4:8] != b"ftyp":
+                        raise ValueError("Invalid MP4 container header")
+                    expected_hash = media.get(digest_key)
+                    if expected_hash and _sha256(candidate) != expected_hash:
+                        raise ValueError("Video hash changed after media generation")
+                    video_status = "draft_video_ready_review"
+                except (OSError, ValueError) as exc:
+                    video_validation_error = str(exc)[:240]
             videos.append({
                 "platform": platform, "story_url": url,
                 "story_title": media.get("story_title") or variants.get("title") or "",
@@ -212,8 +229,8 @@ def prepare_social_queue(outdir: str | Path = "output/v14/image_posts",
                                else media.get("voice_file")),
                 "caption": media.get(caption_key),
                 "video_sha256": media.get(digest_key),
-                "status": "draft_video_ready_review" if video_file
-                    else "mp4_video_required",
+                "status": video_status,
+                "video_validation_error": video_validation_error,
                 "published": False,
                 "requires_human_review": True,
             })
@@ -313,7 +330,12 @@ def main(argv=None) -> int:
                 }))
                 return 0
             if not first["posts"]:
-                print(json.dumps({"status": "no_images_created", "published": False}))
+                print(json.dumps({
+                    "status": "no_images_created",
+                    "failures": first.get("failures", []),
+                    "preview_file": str(Path(args.outdir) / "image_post_preview.json"),
+                    "published": False,
+                }, ensure_ascii=False))
                 return 1
         if os.getenv("CT_V14_HOURLY_MEDIA_ENABLED", "").lower() == "true":
             from ct_v14_hourly_media import prepare_hourly_media

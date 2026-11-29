@@ -526,6 +526,56 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
     return folder / output_name
 
 
+def _first_episode_for_story(story: dict) -> dict | None:
+    """Find episode 1 for this series in the incremental episode catalog."""
+    link = str(story.get("link") or "").strip()
+    parent_url = str(story.get("parent_url") or "").strip()
+    parent_title = str(story.get("parent_title") or "").strip().casefold()
+    number = story.get("episode_number")
+    if not number:
+        match = re.search(
+            r"(?i)(?:episode|ep|chapter|part|எபிசோடு|பகுதி)[\s._:-]*(\d+)",
+            str(story.get("title") or ""),
+        )
+        number = int(match.group(1)) if match else None
+    try:
+        if int(number or 0) == 1:
+            return story
+    except (TypeError, ValueError):
+        pass
+
+    catalog_path = Path("data/v14_episode_catalog.json")
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    for series_url, entry in catalog.get("stories", {}).items():
+        same_series = (
+            (parent_url and (parent_url == series_url
+                             or parent_url == entry.get("parent_url")))
+            or (parent_title and parent_title
+                == str(entry.get("title") or "").strip().casefold())
+        )
+        if not same_series:
+            continue
+        episodes = entry.get("episodes", {})
+        first = [
+            episode for episode in episodes.values()
+            if str(episode.get("episode_number") or "").strip() == "1"
+            and str(episode.get("link") or "").strip()
+        ]
+        if first:
+            first.sort(key=lambda item: str(item.get("link", "")))
+            return first[0]
+    if link:
+        try:
+            if int(number or 0) == 1:
+                return story
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def prepare_hourly_media(outdir: str | Path) -> dict:
     """Generate opted-in promo image/short video/CTA voice for one owned story."""
     if not _enabled():
@@ -573,7 +623,20 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                     "CT_V14_REEL_SECONDS", "90")), 180))
             except ValueError:
                 reel_seconds = 90
+            episode_one = _first_episode_for_story(story)
+            if not episode_one:
+                raise ValueError(
+                    "Episode 1 is not indexed for this series in "
+                    "data/v14_episode_catalog.json"
+                )
+            episode_one_url = str(episode_one.get("link") or "").strip()
+            if not owned_story_url(episode_one_url):
+                raise ValueError("Series episode 1 has no valid owned chapter URL")
             chapter = _chapter_text(story_url)
+            full_episode_chapter = (
+                chapter if episode_one_url == story_url
+                else _chapter_text(episode_one_url)
+            )
             reel_dir = target / "reel"
             long_dir = target / "youtube_full_episode"
             scene_dir = manifest_path.parent / "scenes"
@@ -598,10 +661,11 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 source_sidecar = reel_dir / sidecar
                 if source_sidecar.is_file():
                     shutil.copy2(source_sidecar, shorts_dir / sidecar)
-            long_seconds = max(60, min(3600, len(chapter) // 12))
+            long_seconds = max(60, min(3600, len(full_episode_chapter) // 12))
             long_path = _episode_reel(
-                story, poster, long_dir, long_seconds, scene_dir,
-                narration_text=chapter, output_name="youtube_full_episode_16x9.mp4",
+                episode_one, poster, long_dir, long_seconds, scene_dir,
+                narration_text=full_episode_chapter,
+                output_name="youtube_full_episode_16x9.mp4",
                 is_full_episode=True,
             )
             video_path = reel_path
@@ -632,6 +696,12 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 "youtube_short_sha256": _sha(short_path),
                 "youtube_full_episode_file": long_rel,
                 "youtube_full_episode_sha256": _sha(long_path),
+                "youtube_full_episode_story_url": episode_one_url,
+                "youtube_full_episode_story_title": str(
+                    episode_one.get("title") or title
+                ),
+                "youtube_full_episode_episode_number": 1,
+                "youtube_full_episode_source_text_chars": len(full_episode_chapter),
                 "youtube_full_episode_voice_file": (
                     str(Path(long_rel).with_name("narration.wav")) if voiced else None
                 ),
@@ -646,9 +716,9 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                     Path(long_rel).with_name("subtitles.srt")
                 ),
                 "youtube_full_episode_caption": (
-                    f"{title} | Full Tamil Story Episode\n\n"
-                    f"இந்த வீடியோவில் இணையதள அத்தியாயத்தின் முழு தமிழ் narration உள்ளது.\n"
-                    f"Read the original Tamil episode: {story_url}\n"
+                    f"{episode_one.get('title') or title} | Full Tamil Story Episode 1\n\n"
+                    f"இந்த வீடியோவில் series-ன் Episode 1 முழு தமிழ் narration உள்ளது.\n"
+                    f"Read the original Tamil episode: {episode_one_url}\n"
                     "Original Tamil stories and anime-style fiction from CartoonTamilan.in.\n\n"
                     "#TamilStories #TamilStory #TamilAnime #CartoonTamilan"
                 ),
@@ -672,6 +742,7 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 ),
                 "voice_file": str(Path(video_rel).with_name("narration.wav")) if voiced else None,
                 "source_text_chars": len(chapter),
+                "youtube_full_episode_source_episode": 1,
                 "voice_speed": float(os.getenv("CT_TAMIL_VOICE_SPEED", "1.3")),
                 "reel_duration_target_seconds": reel_seconds,
                 "generated": generated,
@@ -697,6 +768,7 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 "instagram_video_file": instagram_rel,
                 "youtube_short_file": short_rel,
                 "youtube_full_episode_file": long_rel,
+                "youtube_full_episode_story_url": episode_one_url,
                 "voice_speed": float(os.getenv("CT_TAMIL_VOICE_SPEED", "1.3")),
                 "published": False,
             }

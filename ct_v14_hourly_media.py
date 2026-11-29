@@ -317,8 +317,9 @@ def _create_reel_sound_design(music_path: Path, effects_path: Path,
 
 def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                   scene_dir: Path, *, narration_text: str | None = None,
-                  output_name: str = "teaser.mp4", is_full_episode: bool = False) -> Path:
-    """Render a source-faithful vertical episode video with Tamil subtitles and voice."""
+                  output_name: str = "teaser.mp4", is_full_episode: bool = False,
+                  output_size: tuple[int, int] | None = None) -> Path:
+    """Render a source-faithful episode video in a requested social aspect ratio."""
     from poster_generator import find_font, lines_for, require_tamil_shaping
     from PIL import Image, ImageDraw, ImageFont
     require_tamil_shaping()
@@ -344,7 +345,9 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                 f"{label} · முழு எபிசோடைப் படிக்கவும்\nCartoonTamilan.in"]
 
     folder.mkdir(parents=True, exist_ok=True)
-    frame_width, frame_height = (1280, 720) if is_full_episode else (720, 1280)
+    frame_width, frame_height = output_size or (
+        (1280, 720) if is_full_episode else (720, 1280)
+    )
     frame_size = (frame_width, frame_height)
     frames = seconds * 24
     font = Path(find_font()).resolve()
@@ -514,24 +517,45 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
             chapter = _chapter_text(story_url)
             reel_dir = target / "reel"
             long_dir = target / "youtube_full_episode"
+            scene_dir = manifest_path.parent / "scenes"
             reel_path = _episode_reel(
-                story, poster, reel_dir, reel_seconds, manifest_path.parent / "scenes",
-                narration_text=chapter, output_name="reel_9x16.mp4",
+                story, poster, reel_dir, reel_seconds, scene_dir,
+                narration_text=chapter, output_name="instagram_reel_9x16.mp4",
             )
+            # Instagram feed video uses the same chapter excerpt in a 4:5 canvas.
+            instagram_dir = target / "instagram_video"
+            instagram_path = _episode_reel(
+                story, poster, instagram_dir, reel_seconds, scene_dir,
+                narration_text=chapter, output_name="instagram_video_4x5.mp4",
+                output_size=(720, 900),
+            )
+            # The same vertical master is valid for YouTube Shorts; keep a named copy
+            # and matching sidecars so it can be queued independently per platform.
+            shorts_dir = target / "youtube_shorts"
+            shorts_dir.mkdir(parents=True, exist_ok=True)
+            short_path = shorts_dir / "youtube_short_9x16.mp4"
+            shutil.copy2(reel_path, short_path)
+            for sidecar in ("narration.wav", "subtitles.srt"):
+                source_sidecar = reel_dir / sidecar
+                if source_sidecar.is_file():
+                    shutil.copy2(source_sidecar, shorts_dir / sidecar)
             long_seconds = max(60, min(3600, len(chapter) // 12))
             long_path = _episode_reel(
-                story, poster, long_dir, long_seconds, manifest_path.parent / "scenes",
+                story, poster, long_dir, long_seconds, scene_dir,
                 narration_text=chapter, output_name="youtube_full_episode_16x9.mp4",
                 is_full_episode=True,
             )
             video_path = reel_path
-            if not video_path.is_relative_to(root) or not video_path.is_file():
-                raise ValueError("Local motion video was not created safely")
-            if not long_path.is_relative_to(root) or not long_path.is_file():
-                raise ValueError("YouTube full-episode video was not created safely")
+            outputs = (video_path, instagram_path, short_path, long_path)
+            if any(not path.is_relative_to(root) or not path.is_file()
+                   for path in outputs):
+                raise ValueError("One or more local episode videos were not created safely")
             video_rel = str(reel_path.relative_to(root))
+            instagram_rel = str(instagram_path.relative_to(root))
+            short_rel = str(short_path.relative_to(root))
             long_rel = str(long_path.relative_to(root))
-            generated = ["reel_1_to_3_minutes", "full_chapter_youtube_video",
+            generated = ["instagram_reel_9x16", "instagram_feed_video_4x5",
+                         "youtube_short_9x16", "full_chapter_youtube_video",
                          "source_text_tamil_subtitles"]
             voiced = os.getenv("CT_V14_LOCAL_VOICE_ENABLED", "true").lower() == "true"
             if voiced:
@@ -543,12 +567,22 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 "video_sha256": _sha(reel_path),
                 "video_with_voice_file": video_rel if voiced else None,
                 "video_with_voice_sha256": _sha(reel_path) if voiced else None,
+                "instagram_video_file": instagram_rel,
+                "instagram_video_sha256": _sha(instagram_path),
+                "youtube_short_file": short_rel,
+                "youtube_short_sha256": _sha(short_path),
                 "youtube_full_episode_file": long_rel,
                 "youtube_full_episode_sha256": _sha(long_path),
                 "youtube_full_episode_voice_file": (
                     str(Path(long_rel).with_name("narration.wav")) if voiced else None
                 ),
                 "reel_subtitles_file": str(Path(video_rel).with_name("subtitles.srt")),
+                "instagram_video_subtitles_file": str(
+                    Path(instagram_rel).with_name("subtitles.srt")
+                ),
+                "youtube_short_subtitles_file": str(
+                    Path(short_rel).with_name("subtitles.srt")
+                ),
                 "youtube_full_episode_subtitles_file": str(
                     Path(long_rel).with_name("subtitles.srt")
                 ),
@@ -564,6 +598,16 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                     f"இந்த அத்தியாயத்தின் காட்சிகளைப் பாருங்கள். முழு கதை: {story_url}\n"
                     "Discover original Tamil stories at CartoonTamilan.in.\n\n"
                     "#TamilStories #TamilReels #TamilAnime #CartoonTamilan"
+                ),
+                "instagram_video_caption": (
+                    f"{title} | Tamil Story Video\n\n"
+                    f"முழு அத்தியாயம்: {story_url}\n"
+                    "#TamilStories #TamilAnime #CartoonTamilan"
+                ),
+                "youtube_short_caption": (
+                    f"{title} | Tamil Story Short\n\n"
+                    f"முழு அத்தியாயம்: {story_url}\n"
+                    "#TamilStories #YouTubeShorts #TamilStory"
                 ),
                 "voice_file": str(Path(video_rel).with_name("narration.wav")) if voiced else None,
                 "source_text_chars": len(chapter),
@@ -589,6 +633,8 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 "errors": [],
                 "story_url": story_url,
                 "reel_file": video_rel,
+                "instagram_video_file": instagram_rel,
+                "youtube_short_file": short_rel,
                 "youtube_full_episode_file": long_rel,
                 "voice_speed": float(os.getenv("CT_TAMIL_VOICE_SPEED", "1.3")),
                 "published": False,

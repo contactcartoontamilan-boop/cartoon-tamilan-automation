@@ -137,6 +137,18 @@ def _voice_timeline(cues, seconds, work, scene_dir):
     with wave.open(str(work / "narration.wav"), "wb") as track:
         for index, caption in enumerate(cues):
             spoken = caption.split("\nCartoonTamilan.in")[0].replace(" · ", ". ")
+            if provider == "indic_tiny":
+                unsupported = sorted({
+                    char for char in spoken
+                    if char.isalpha() and not 0x0B80 <= ord(char) <= 0x0BFF
+                })
+                if unsupported:
+                    sample = "".join(unsupported[:12])
+                    raise ValueError(
+                        f"Indic Tiny Tamil voice cannot safely read non-Tamil letters "
+                        f"in scene {index + 1}: {sample!r}; clean the source text or "
+                        "select a voice that supports those letters"
+                    )
             # An episode editor can supply a recorded reading for this exact cue.
             path = scene_dir / f"voice_{index+1:02d}.wav"
             transcript = path.with_suffix(".txt")
@@ -784,7 +796,8 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 "status": "failed",
                 "generated": [],
                 "errors": [{"asset": "local_video",
-                            "error_type": type(exc).__name__}],
+                            "error_type": type(exc).__name__,
+                            "reason": str(exc)[:300]}],
                 "published": False,
                 "provider": "local_ffmpeg",
             }
@@ -793,7 +806,8 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 "status": "failed",
                 "generated": [],
                 "errors": [{"asset": "local_video",
-                            "error_type": type(exc).__name__}],
+                            "error_type": type(exc).__name__,
+                            "reason": str(exc)[:300]}],
                 "story_url": story_url,
                 "published": False,
             }
@@ -970,6 +984,20 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
     preview = json.loads(preview_path.read_text(encoding="utf-8"))
     manifests = preview.get("story_manifests", [])
     completed, errors, generated = [], [], []
+    if not manifests:
+        detail = {
+            "status": "no_selected_stories",
+            "generated": [],
+            "errors": [{"asset": "story_selection",
+                        "error_type": "NoStoryManifests",
+                        "reason": "image_post_preview.json has no selected story manifests"}],
+            "generated_media_count": 0,
+            "published": False,
+            "provider": "local_ffmpeg",
+        }
+        preview["multimedia_generation"] = detail
+        _write_json(preview_path, preview)
+        return detail
     for relative in manifests:
         try:
             manifest_path = (root / relative).resolve()
@@ -993,7 +1021,7 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
         if isinstance(item, dict) and item.get("story_url"):
             by_url[item["story_url"]] = item
     preview["generated_media"] = list(by_url.values())
-    status = "generated_local_episode_videos" if not errors else (
+    status = "generated_local_episode_videos" if completed and not errors else (
         "partial" if completed else "failed"
     )
     preview["multimedia_generation"] = {

@@ -141,13 +141,32 @@ def _require_live(item: dict, confirm: str | None) -> None:
             raise ValueError("Missing environment variables: " + ", ".join(missing))
 
 
+def _provider_error(data: dict) -> str:
+    """Return a short provider diagnostic without exposing request credentials."""
+    error = data.get("error")
+    if isinstance(error, dict):
+        parts = []
+        for key in ("type", "code", "error_subcode", "message", "fbtrace_id"):
+            value = error.get(key)
+            if value not in (None, ""):
+                parts.append(f"{key}={str(value)[:180]}")
+        return "; ".join(parts)
+    if isinstance(error, str):
+        return error[:300]
+    return ""
+
+
 def _meta_response(response: requests.Response) -> dict:
     try:
         data = response.json()
     except ValueError as exc:
         raise RuntimeError("Meta returned invalid JSON") from exc
     if not response.ok or not isinstance(data, dict) or "error" in data:
-        raise RuntimeError("Meta video publishing failed: HTTP " + str(response.status_code))
+        detail = _provider_error(data) if isinstance(data, dict) else ""
+        suffix = f"; {detail}" if detail else ""
+        raise RuntimeError(
+            f"Meta video publishing failed: HTTP {response.status_code}{suffix}"
+        )
     return data
 
 
@@ -249,7 +268,11 @@ def _publish_facebook_reel(item: dict) -> dict:
     except ValueError as exc:
         raise RuntimeError("Facebook Reel upload returned invalid JSON") from exc
     if not uploaded.ok or uploaded_data.get("success") is not True:
-        raise RuntimeError("Facebook Reel video upload failed: HTTP " + str(uploaded.status_code))
+        detail = _provider_error(uploaded_data)
+        suffix = f"; {detail}" if detail else ""
+        raise RuntimeError(
+            f"Facebook Reel video upload failed: HTTP {uploaded.status_code}{suffix}"
+        )
     finished = _meta_response(requests.post(
         path,
         data={
@@ -345,8 +368,12 @@ def _connect(path: str | Path) -> sqlite3.Connection:
     connection.execute("""CREATE TABLE IF NOT EXISTS deliveries (
         platform TEXT NOT NULL, draft_id TEXT NOT NULL, story_url TEXT NOT NULL,
         status TEXT NOT NULL, remote_id TEXT, attempted_at TEXT NOT NULL,
+        error TEXT,
         PRIMARY KEY (platform, draft_id)
     )""")
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(deliveries)")}
+    if "error" not in columns:
+        connection.execute("ALTER TABLE deliveries ADD COLUMN error TEXT")
     connection.commit()
     return connection
 
@@ -383,16 +410,19 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
     try:
         connection.execute("BEGIN IMMEDIATE")
         prior = connection.execute(
-            "SELECT status,remote_id FROM deliveries WHERE platform=? AND draft_id=?",
+            "SELECT status,remote_id,error FROM deliveries WHERE platform=? AND draft_id=?",
             (platform, item["id"]),
         ).fetchone()
         if prior:
             connection.commit()
             return {"status": "already_attempted", "published": prior[0] == "published",
-                    "platform": platform, "remote_id": prior[1]}
+                    "platform": platform, "remote_id": prior[1], "error": prior[2],
+                    "retry_safe": False}
         from datetime import datetime, timezone
         connection.execute(
-            "INSERT INTO deliveries VALUES (?,?,?,?,?,?)",
+            """INSERT INTO deliveries
+               (platform,draft_id,story_url,status,remote_id,attempted_at)
+               VALUES (?,?,?,?,?,?)""",
             (platform, item["id"], story_url, "inflight", None,
              datetime.now(timezone.utc).isoformat()),
         )
@@ -403,20 +433,30 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             if not remote_id:
                 raise RuntimeError("Platform returned no confirmed publication ID")
             connection.execute(
-                "UPDATE deliveries SET status='published',remote_id=? WHERE platform=? AND draft_id=?",
+                """UPDATE deliveries SET status='published',remote_id=?,error=NULL
+                   WHERE platform=? AND draft_id=?""",
                 (remote_id, platform, item["id"]),
             )
             connection.commit()
             return {"status": "completed", "published": True,
                     "platform": platform, "remote_id": remote_id}
         except Exception as exc:
+            message = str(exc)
+            for name in ("META_PAGE_ACCESS_TOKEN", "YOUTUBE_CLIENT_SECRET",
+                         "YOUTUBE_REFRESH_TOKEN"):
+                secret = os.getenv(name, "")
+                if secret:
+                    message = message.replace(secret, "[REDACTED]")
+            message = message[:500]
             connection.execute(
-                "UPDATE deliveries SET status='uncertain' WHERE platform=? AND draft_id=?",
-                (platform, item["id"]),
+                """UPDATE deliveries SET status='uncertain',error=?
+                   WHERE platform=? AND draft_id=?""",
+                (message, platform, item["id"]),
             )
             connection.commit()
             return {"status": "needs_reconciliation", "published": False,
                     "platform": platform, "error_type": type(exc).__name__,
+                    "error": message, "retry_safe": False,
                     "note": "Check the platform manually; no automatic retry"}
     finally:
         connection.close()

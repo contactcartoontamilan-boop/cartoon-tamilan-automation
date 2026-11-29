@@ -382,11 +382,12 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                 filters.append(
                     f"[{voice_index}:a]highpass=f=65,"
                     "loudnorm=I=-17:TP=-1.5:LRA=8,"
-                    "pan=stereo|c0=c0|c1=c0[voice];"
+                    "pan=stereo|c0=c0|c1=c0[voice_src];"
+                    "[voice_src]asplit=2[voice_sc][voice_mix];"
                     f"[{sound_index}:a]volume=0.65,pan=stereo|c0=c0|c1=c0[bed];"
-                    "[bed][voice]sidechaincompress=threshold=0.025:ratio=6:"
+                    "[bed][voice_sc]sidechaincompress=threshold=0.025:ratio=6:"
                     "attack=25:release=450[ducked];"
-                    "[ducked][voice]amix=inputs=2:duration=first:weights='1 1',"
+                    "[ducked][voice_mix]amix=inputs=2:duration=first:weights='1 1',"
                     "loudnorm=I=-16:TP=-1.5:LRA=8[aout]"
                 )
                 audio = ["-map", "[aout]", "-ar", "48000",

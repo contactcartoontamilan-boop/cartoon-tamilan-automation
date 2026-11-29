@@ -576,8 +576,8 @@ def _first_episode_for_story(story: dict) -> dict | None:
     return None
 
 
-def prepare_hourly_media(outdir: str | Path) -> dict:
-    """Generate opted-in promo image/short video/CTA voice for one owned story."""
+def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) -> dict:
+    """Generate promo and episode videos for one selected owned chapter."""
     if not _enabled():
         return {"status": "disabled", "generated": []}
 
@@ -590,8 +590,16 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
     if not manifests:
         return {"status": "no_story_manifest", "generated": []}
 
-    manifest_path = (root / manifests[0]).resolve()
-    if not manifest_path.is_relative_to(root) or not manifest_path.is_file():
+    manifest_path = None
+    for relative in manifests:
+        candidate = (root / relative).resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            continue
+        candidate_manifest = json.loads(candidate.read_text(encoding="utf-8"))
+        if not story_url or str(candidate_manifest.get("story", {}).get("link", "")).strip() == story_url:
+            manifest_path = candidate
+            break
+    if manifest_path is None:
         return {"status": "invalid_story_manifest", "generated": []}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     story = manifest.get("story", {})
@@ -623,20 +631,17 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                     "CT_V14_REEL_SECONDS", "90")), 180))
             except ValueError:
                 reel_seconds = 90
-            episode_one = _first_episode_for_story(story)
-            if not episode_one:
-                raise ValueError(
-                    "Episode 1 is not indexed for this series in "
-                    "data/v14_episode_catalog.json"
+            # Each output uses this manifest's exact episode URL, title and source text.
+            episode_url = story_url
+            episode_number = story.get("episode_number")
+            if not episode_number:
+                match = re.search(
+                    r"(?i)(?:episode|ep|chapter|part|எபிசோடு|பகுதி)[\s._:-]*(\d+)",
+                    title,
                 )
-            episode_one_url = str(episode_one.get("link") or "").strip()
-            if not owned_story_url(episode_one_url):
-                raise ValueError("Series episode 1 has no valid owned chapter URL")
+                episode_number = int(match.group(1)) if match else None
             chapter = _chapter_text(story_url)
-            full_episode_chapter = (
-                chapter if episode_one_url == story_url
-                else _chapter_text(episode_one_url)
-            )
+            full_episode_chapter = chapter
             reel_dir = target / "reel"
             long_dir = target / "youtube_full_episode"
             scene_dir = manifest_path.parent / "scenes"
@@ -663,7 +668,7 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                     shutil.copy2(source_sidecar, shorts_dir / sidecar)
             long_seconds = max(60, min(3600, len(full_episode_chapter) // 12))
             long_path = _episode_reel(
-                episode_one, poster, long_dir, long_seconds, scene_dir,
+                story, poster, long_dir, long_seconds, scene_dir,
                 narration_text=full_episode_chapter,
                 output_name="youtube_full_episode_16x9.mp4",
                 is_full_episode=True,
@@ -696,11 +701,11 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 "youtube_short_sha256": _sha(short_path),
                 "youtube_full_episode_file": long_rel,
                 "youtube_full_episode_sha256": _sha(long_path),
-                "youtube_full_episode_story_url": episode_one_url,
-                "youtube_full_episode_story_title": str(
-                    episode_one.get("title") or title
-                ),
-                "youtube_full_episode_episode_number": 1,
+                "series_title": str(story.get("parent_title") or story.get("series_title") or title),
+                "episode_number": episode_number,
+                "youtube_full_episode_story_url": episode_url,
+                "youtube_full_episode_story_title": title,
+                "youtube_full_episode_episode_number": episode_number,
                 "youtube_full_episode_source_text_chars": len(full_episode_chapter),
                 "youtube_full_episode_voice_file": (
                     str(Path(long_rel).with_name("narration.wav")) if voiced else None
@@ -716,14 +721,15 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                     Path(long_rel).with_name("subtitles.srt")
                 ),
                 "youtube_full_episode_caption": (
-                    f"{episode_one.get('title') or title} | Full Tamil Story Episode 1\n\n"
-                    f"இந்த வீடியோவில் series-ன் Episode 1 முழு தமிழ் narration உள்ளது.\n"
-                    f"Read the original Tamil episode: {episode_one_url}\n"
+                    f"{title} | Full Tamil Story Episode {episode_number or ''}\n\n"
+                    f"இந்த வீடியோவில் இந்தத் தொடரின் Episode {episode_number or ''} முழு தமிழ் கதை narration உள்ளது.\n"
+                    f"முழுக் கதையைப் படிக்க: {episode_url}\n"
+                    f"Full episode video: CartoonTamilan Official YouTube Channel\n"
                     "Original Tamil stories and anime-style fiction from CartoonTamilan.in.\n\n"
                     "#TamilStories #TamilStory #TamilAnime #CartoonTamilan"
                 ),
                 "reel_caption": (
-                    f"{title} | Tamil Story Reel\n\n"
+                    f"{title} | Episode {episode_number or ''} | Tamil Story Reel\n\n"
                     f"முழுக் கதையைப் படிக்க: {story_url}\n"
                     "முழு வீடியோவைப் பார்க்க: CartoonTamilan Official YouTube Channel\n\n"
                     "#TamilStories #TamilReels #TamilAnime #CartoonTamilan"
@@ -735,14 +741,14 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                     "#TamilStories #TamilAnime #CartoonTamilan"
                 ),
                 "youtube_short_caption": (
-                    f"{title} | Tamil Story Short\n\n"
+                    f"{title} | Episode {episode_number or ''} | Tamil Story Short\n\n"
                     f"முழுக் கதையைப் படிக்க: {story_url}\n"
                     "முழு episode video: CartoonTamilan Official YouTube Channel\n"
                     "#TamilStories #YouTubeShorts #TamilStory"
                 ),
                 "voice_file": str(Path(video_rel).with_name("narration.wav")) if voiced else None,
                 "source_text_chars": len(chapter),
-                "youtube_full_episode_source_episode": 1,
+                "youtube_full_episode_source_episode": episode_number,
                 "voice_speed": float(os.getenv("CT_TAMIL_VOICE_SPEED", "1.3")),
                 "reel_duration_target_seconds": reel_seconds,
                 "generated": generated,
@@ -768,7 +774,7 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 "instagram_video_file": instagram_rel,
                 "youtube_short_file": short_rel,
                 "youtube_full_episode_file": long_rel,
-                "youtube_full_episode_story_url": episode_one_url,
+                "youtube_full_episode_story_url": episode_url,
                 "voice_speed": float(os.getenv("CT_TAMIL_VOICE_SPEED", "1.3")),
                 "published": False,
             }
@@ -952,6 +958,51 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
         "story_url": story_url,
         "published": False,
     }
+
+def prepare_hourly_media(outdir: str | Path) -> dict:
+    """Generate media for every selected episode manifest (normally three/day)."""
+    if not _enabled():
+        return {"status": "disabled", "generated": [], "errors": []}
+    root = Path(outdir).resolve()
+    preview_path = root / "image_post_preview.json"
+    if not preview_path.is_file():
+        return {"status": "no_story_preview", "generated": [], "errors": []}
+    preview = json.loads(preview_path.read_text(encoding="utf-8"))
+    manifests = preview.get("story_manifests", [])
+    completed, errors, generated = [], [], []
+    for relative in manifests:
+        try:
+            manifest_path = (root / relative).resolve()
+            if not manifest_path.is_relative_to(root) or not manifest_path.is_file():
+                raise ValueError("Invalid selected episode manifest")
+            story = json.loads(manifest_path.read_text(encoding="utf-8")).get("story", {})
+            result = _prepare_one_hourly_media(outdir, str(story.get("link") or ""))
+            if result.get("status") in {"generated_local_episode_videos", "generated"}:
+                current = json.loads(preview_path.read_text(encoding="utf-8"))
+                completed.extend(current.get("generated_media", []))
+                generated.extend(result.get("generated", []))
+            else:
+                errors.append({"story_url": story.get("link"), "status": result.get("status")})
+        except Exception as exc:
+            errors.append({"story_url": story.get("link"), "error_type": type(exc).__name__,
+                           "reason": str(exc)[:300]})
+    preview = json.loads(preview_path.read_text(encoding="utf-8"))
+    # Keep one media record per selected story; do not overwrite earlier episodes.
+    by_url = {}
+    for item in completed:
+        if isinstance(item, dict) and item.get("story_url"):
+            by_url[item["story_url"]] = item
+    preview["generated_media"] = list(by_url.values())
+    status = "generated_local_episode_videos" if not errors else (
+        "partial" if completed else "failed"
+    )
+    preview["multimedia_generation"] = {
+        "status": status, "generated": sorted(set(generated)),
+        "errors": errors, "published": False, "provider": "local_ffmpeg",
+    }
+    _write_json(preview_path, preview)
+    return {"status": status, "generated": sorted(set(generated)),
+            "errors": errors, "generated_media_count": len(by_url), "published": False}
 
 
 __all__ = ["prepare_hourly_media"]

@@ -88,7 +88,11 @@ def _scene_picture(index, passage, cover, scene_dir, destination, used,
         if digest not in used:
             used.add(digest)
             canvas = Image.new("RGB", dimensions, "#101827")
-            canvas.paste(picture, ((720-picture.width)//2, (1280-picture.height)//2))
+            canvas.paste(
+                picture,
+                ((dimensions[0] - picture.width) // 2,
+                 (dimensions[1] - picture.height) // 2),
+            )
             canvas.save(destination)
             return
     # Keep the episode's visual identity when numbered scene illustrations are missing.
@@ -226,6 +230,49 @@ def _chapter_text(url: str) -> str:
     return text
 
 
+def _create_reel_sound_design(path: Path, boundaries: list[int], rate: int = 24000) -> None:
+    """Create an original, quiet ambient bed plus soft transition whooshes."""
+    import random
+    import struct
+
+    frames = max(1, round(boundaries[-1] * rate / 24))
+    effects = [0.0] * frames
+    rng = random.Random(4217)
+    effect_frames = max(1, int(rate * 0.42))
+    for boundary in boundaries[1:-1]:
+        start = round(boundary * rate / 24)
+        end = min(frames, start + effect_frames)
+        for sample_index in range(start, end):
+            phase = (sample_index - start) / effect_frames
+            envelope = math.sin(math.pi * phase) ** 1.5
+            noise = rng.uniform(-1.0, 1.0)
+            low_thump = math.sin(2 * math.pi * (78 - 34 * phase) *
+                                 (sample_index - start) / rate)
+            effects[sample_index] += envelope * (0.075 * noise + 0.035 * low_thump)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        block = bytearray()
+        for index in range(frames):
+            t = index / rate
+            # Soft original harmonic pad; kept well below narration level.
+            bed = (
+                0.018 * math.sin(2 * math.pi * 110.0 * t)
+                + 0.012 * math.sin(2 * math.pi * 164.81 * t)
+                + 0.009 * math.sin(2 * math.pi * 220.0 * t)
+            )
+            value = max(-0.95, min(0.95, bed + effects[index]))
+            block.extend(struct.pack("<h", int(value * 32767)))
+            if len(block) >= 65536:
+                out.writeframesraw(block)
+                block.clear()
+        if block:
+            out.writeframesraw(block)
+
+
 def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                   scene_dir: Path, *, narration_text: str | None = None,
                   output_name: str = "teaser.mp4", is_full_episode: bool = False) -> Path:
@@ -319,9 +366,37 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
         sequence = "".join(f"[s{i}]" for i in range(len(cues)))
         filters.append(sequence + f"concat=n={len(cues)}:v=1:a=0[out]")
         audio = ["-an"]
+        sound_design_enabled = (
+            not is_full_episode
+            and os.getenv("CT_V14_REEL_SOUND_DESIGN_ENABLED", "true").lower() == "true"
+        )
+        sound_path = work / "sound_design.wav"
+        if sound_design_enabled:
+            _create_reel_sound_design(sound_path, boundaries)
         if voiced:
             inputs.extend(["-i", "narration.wav"])
-            audio = ["-map", f"{len(cues)}:a:0", "-af", "highpass=f=65,loudnorm=I=-17:TP=-1.5:LRA=8", "-ar", "48000", "-c:a", "aac", "-b:a", "128k"]
+            voice_index = len(cues)
+            if sound_design_enabled:
+                inputs.extend(["-i", sound_path.name])
+                sound_index = voice_index + 1
+                filters.append(
+                    f"[{voice_index}:a]highpass=f=65,"
+                    "loudnorm=I=-17:TP=-1.5:LRA=8,"
+                    "pan=stereo|c0=c0|c1=c0[voice];"
+                    f"[{sound_index}:a]volume=0.65,pan=stereo|c0=c0|c1=c0[bed];"
+                    "[bed][voice]sidechaincompress=threshold=0.025:ratio=6:"
+                    "attack=25:release=450[ducked];"
+                    "[ducked][voice]amix=inputs=2:duration=first:weights='1 1',"
+                    "loudnorm=I=-16:TP=-1.5:LRA=8[aout]"
+                )
+                audio = ["-map", "[aout]", "-ar", "48000",
+                         "-c:a", "aac", "-b:a", "160k"]
+            else:
+                audio = [
+                    "-map", f"{voice_index}:a:0",
+                    "-af", "highpass=f=65,loudnorm=I=-17:TP=-1.5:LRA=8",
+                    "-ar", "48000", "-c:a", "aac", "-b:a", "128k",
+                ]
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *inputs,
                         "-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
                         "-map", "[out]", *audio,

@@ -107,6 +107,9 @@ def _load_video(outdir: str | Path, platform: str, story_url: str) -> dict:
     return {
         "id": draft_id, "platform": platform, "source_platform": source_platform,
         "story_url": story_url, "story_title": title, "caption": caption,
+        "series_title": str(draft.get("series_title") or title),
+        "episode_number": draft.get("episode_number"),
+        "youtube_title": str(draft.get("youtube_title") or title),
         "video_file": str(video), "video_sha256": digest,
         "is_ai_generated": True,
     }
@@ -289,8 +292,7 @@ def _publish_youtube_video(item: dict, *, is_short: bool) -> dict:
     size = path.stat().st_size
     metadata = {
         "snippet": {
-            "title": ((item["story_title"][:85] + " #Shorts") if is_short
-                      else item["story_title"][:100]),
+            "title": item.get("youtube_title", item["story_title"])[:100],
             "description": item["caption"][:5000],
             "tags": (["CartoonTamilan", "TamilStories", "Shorts"] if is_short else
                      ["CartoonTamilan", "TamilStories", "TamilAnime", "FullEpisode"]),

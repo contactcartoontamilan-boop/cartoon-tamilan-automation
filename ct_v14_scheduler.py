@@ -120,7 +120,8 @@ def refresh_hourly_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
         completed = subprocess.run(
             [sys.executable, "ct_v14_social_queue.py", "create-and-prepare",
              "--limit", "3", "--outdir", outdir,
-             "--exclude-scheduled-from", str(schedule_path)],
+             "--exclude-scheduled-from", str(schedule_path),
+             "--recycle-scheduled"],
             check=False, capture_output=True, text=True, timeout=900,
         )
         summary = {}
@@ -353,6 +354,90 @@ def init_state(path: Path = STATE) -> sqlite3.Connection:
 
 def process_due(outdir: str, schedule_path: Path = SCHEDULE,
                 state_path: Path = STATE) -> dict:
+    """Publish due drafts before refreshing the queue they depend on.
+
+    Queue refreshes replace the active verified queue. Running them before due
+    jobs made those jobs fail verification at the top of each hour.
+    """
+    now = datetime.now(timezone.utc)
+    results = []
+
+    # Deliver from the current verified queue first. The upcoming refresh below
+    # prepares the next slot only after the current slot has been handled.
+    if schedule_path.exists():
+        jobs = read_jobs(schedule_path)
+        db = init_state(state_path)
+        try:
+            for job in jobs:
+                due = datetime.fromisoformat(job["scheduled_at"]).astimezone(timezone.utc)
+                if due > now:
+                    continue
+                row = db.execute("SELECT status FROM jobs WHERE job_id=?", (job["id"],)).fetchone()
+                if row:
+                    results.append({"id": job["id"], "status": row[0]})
+                    continue
+                result = None
+                try:
+                    if job["platform"] in VIDEO_PLATFORMS:
+                        from ct_v14_video_publish import run as run_video
+                        result = run_video(
+                            outdir, platform=job["platform"],
+                            story_url=job["story_url"], live=True,
+                            confirm=CONFIRMATION,
+                            delivery_cycle=int(job.get("repost_round", 0)),
+                        )
+                    else:
+                        result = run(outdir, platform=job["platform"],
+                                     story_url=job["story_url"], live=True,
+                                     confirm=CONFIRMATION,
+                                     delivery_cycle=int(job.get("repost_round", 0)))
+                    statuses = [item.get("status") for item in result.get("results", [])]
+                    if job["platform"] in VIDEO_PLATFORMS:
+                        status = ("published" if result.get("status") == "completed"
+                                  and result.get("published") is True
+                                  else "needs_reconciliation")
+                    else:
+                        status = ("published" if result.get("status") == "completed"
+                                  and statuses and all(s == "published" for s in statuses)
+                                  else "needs_reconciliation")
+                    detail = json.dumps(result, ensure_ascii=False)
+                except Exception as exc:
+                    message = str(exc)
+                    if type(exc).__name__ in {"PermissionError", "ValueError", "FileNotFoundError"}:
+                        result_row = {"id": job["id"], "status": "blocked",
+                                      "error_type": type(exc).__name__, "message": message}
+                        # A queue mismatch is permanent for this stale scheduled
+                        # draft; persist it so it does not block future hourly work.
+                        stale_queue = any(marker in message for marker in (
+                            "Requested story is not in the verified queue",
+                            "Expected exactly one draft for ",
+                            "Expected exactly one queued video for this platform and story",
+                        ))
+                        if stale_queue:
+                            detail = json.dumps(result_row, ensure_ascii=False)
+                            db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)",
+                                       (job["id"], "blocked",
+                                        datetime.now(timezone.utc).isoformat(), detail))
+                            db.commit()
+                        results.append(result_row)
+                        continue
+                    # An unknown error may have reached Meta; never auto-retry it.
+                    status = "needs_reconciliation"
+                    detail = type(exc).__name__
+
+                db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)",
+                           (job["id"], status, datetime.now(timezone.utc).isoformat(), detail))
+                db.commit()
+                result_row = {"id": job["id"], "status": status}
+                if status == "needs_reconciliation":
+                    if isinstance(result, dict):
+                        result_row["error"] = result.get("error") or result.get("error_type")
+                    else:
+                        result_row["error"] = "Publisher returned an invalid result"
+                results.append(result_row)
+        finally:
+            db.close()
+
     daily_queue = refresh_hourly_queue(outdir, schedule_path)
     sync = sync_queue(outdir, schedule_path)
     try:
@@ -360,73 +445,10 @@ def process_due(outdir: str, schedule_path: Path = SCHEDULE,
         intelligence = refresh_intelligence()
     except Exception as exc:
         intelligence = {"status": "refresh_failed", "error_type": type(exc).__name__}
-    if not schedule_path.exists():
-        return {"checked_at": datetime.now(timezone.utc).isoformat(),
-                "daily_queue": daily_queue, "auto_schedule": sync, "intelligence": intelligence, "results": [],
-                "live_enabled_only_by_explicit_env_gates": True}
-    jobs = read_jobs(schedule_path)
-    now = datetime.now(timezone.utc)
-    db = init_state(state_path)
-    results = []
-    try:
-        for job in jobs:
-            due = datetime.fromisoformat(job["scheduled_at"]).astimezone(timezone.utc)
-            if due > now:
-                continue
-            row = db.execute("SELECT status FROM jobs WHERE job_id=?", (job["id"],)).fetchone()
-            if row:
-                results.append({"id": job["id"], "status": row[0]})
-                continue
-            result = None
-            try:
-                if job["platform"] in VIDEO_PLATFORMS:
-                    from ct_v14_video_publish import run as run_video
-                    result = run_video(
-                        outdir, platform=job["platform"],
-                        story_url=job["story_url"], live=True,
-                        confirm=CONFIRMATION,
-                        delivery_cycle=int(job.get("repost_round", 0)),
-                    )
-                else:
-                    result = run(outdir, platform=job["platform"],
-                                 story_url=job["story_url"], live=True,
-                                 confirm=CONFIRMATION,
-                                 delivery_cycle=int(job.get("repost_round", 0)))
-                statuses = [item.get("status") for item in result.get("results", [])]
-                if job["platform"] in VIDEO_PLATFORMS:
-                    status = ("published" if result.get("status") == "completed"
-                              and result.get("published") is True
-                              else "needs_reconciliation")
-                else:
-                    status = ("published" if result.get("status") == "completed"
-                              and statuses and all(s == "published" for s in statuses)
-                              else "needs_reconciliation")
-                detail = json.dumps(result, ensure_ascii=False)
-            except Exception as exc:
-                # Failed preflights can be retried after configuration is fixed.
-                if type(exc).__name__ in {"PermissionError", "ValueError", "FileNotFoundError"}:
-                    results.append({"id": job["id"], "status": "blocked",
-                                    "error_type": type(exc).__name__, "message": str(exc)})
-                    continue
-                # An unknown error may have reached Meta; never auto-retry it.
-                status = "needs_reconciliation"
-                detail = type(exc).__name__
-            db.execute("INSERT INTO jobs VALUES (?,?,?,?)",
-                       (job["id"], status, datetime.now(timezone.utc).isoformat(), detail))
-            db.commit()
-            result_row = {"id": job["id"], "status": status}
-            if status == "needs_reconciliation":
-                if isinstance(result, dict):
-                    result_row["error"] = result.get("error") or result.get("error_type")
-                else:
-                    result_row["error"] = "Publisher returned an invalid result"
-            results.append(result_row)
-    finally:
-        db.close()
+
     return {"checked_at": now.isoformat(), "daily_queue": daily_queue,
             "auto_schedule": sync, "intelligence": intelligence, "results": results,
             "live_enabled_only_by_explicit_env_gates": True}
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Process automatically scheduled V14 social image and video jobs")

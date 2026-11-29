@@ -395,6 +395,7 @@ def process_due(outdir: str, schedule_path: Path = SCHEDULE,
             if row:
                 results.append({"id": job["id"], "status": row[0]})
                 continue
+            result = None
             try:
                 if job["platform"] in VIDEO_PLATFORMS:
                     from ct_v14_video_publish import run as run_video

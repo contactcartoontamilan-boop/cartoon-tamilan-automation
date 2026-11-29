@@ -645,13 +645,44 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 reel_seconds = 90
             # Each output uses this manifest's exact episode URL, title and source text.
             episode_url = story_url
-            episode_number = story.get("episode_number")
-            if not episode_number:
-                match = re.search(
-                    r"(?i)(?:episode|ep|chapter|part|எபிசோடு|பகுதி)[\s._:-]*(\d+)",
-                    title,
+            raw_episode_number = story.get("episode_number")
+            title_match = re.search(
+                r"(?i)(?:episode|ep|chapter|part|எபிசோடு|பகுதி)[\s._:-]*(\d+)",
+                title,
+            )
+            url_match = re.search(
+                r"(?i)(?:episode|ep|chapter|part)[\s._:-]*(\d+)",
+                urlsplit(story_url).path,
+            )
+            candidates = []
+            for value in (
+                raw_episode_number,
+                title_match.group(1) if title_match else None,
+                url_match.group(1) if url_match else None,
+            ):
+                if value not in (None, ""):
+                    try:
+                        candidates.append(int(value))
+                    except (TypeError, ValueError):
+                        raise ValueError("Episode number is not a valid integer")
+            if not candidates or any(number <= 0 for number in candidates):
+                raise ValueError("Episode number missing or invalid; refusing to create an unlabeled episode")
+            if len(set(candidates)) != 1:
+                raise ValueError(
+                    "Episode number conflicts between story metadata, title and URL"
                 )
-                episode_number = int(match.group(1)) if match else None
+            episode_number = candidates[0]
+            series_title = str(
+                story.get("parent_title") or story.get("series_title")
+                or story.get("series_name") or ""
+            ).strip()
+            if not series_title:
+                series_title = re.sub(
+                    r"(?i)(?:[-_ ]+(?:episode|ep|chapter|part|எபிசோடு|பகுதி)[-_ ]*\d+.*)$",
+                    "", title,
+                ).replace("-", " ").replace("_", " ").strip()
+            if not series_title:
+                raise ValueError("Series title missing; refusing to publish an unnamed episode")
             chapter = _chapter_text(story_url)
             full_episode_chapter = chapter
             reel_dir = target / "reel"
@@ -713,7 +744,7 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 "youtube_short_sha256": _sha(short_path),
                 "youtube_full_episode_file": long_rel,
                 "youtube_full_episode_sha256": _sha(long_path),
-                "series_title": str(story.get("parent_title") or story.get("series_title") or title),
+                "series_title": series_title,
                 "episode_number": episode_number,
                 "youtube_full_episode_story_url": episode_url,
                 "youtube_full_episode_story_title": title,

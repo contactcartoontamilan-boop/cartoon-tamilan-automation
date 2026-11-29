@@ -230,47 +230,89 @@ def _chapter_text(url: str) -> str:
     return text
 
 
-def _create_reel_sound_design(path: Path, boundaries: list[int], rate: int = 24000) -> None:
-    """Create an original, quiet ambient bed plus soft transition whooshes."""
+def _create_reel_sound_design(music_path: Path, effects_path: Path,
+                               boundaries: list[int], cues: list[str],
+                               rate: int = 24000) -> None:
+    """Create separate original music and scene-synced effect tracks."""
     import random
     import struct
 
     frames = max(1, round(boundaries[-1] * rate / 24))
     effects = [0.0] * frames
     rng = random.Random(4217)
-    effect_frames = max(1, int(rate * 0.42))
-    for boundary in boundaries[1:-1]:
+    effect_frames = max(1, int(rate * 0.48))
+    magic_words = ("மாய", "சக்தி", "மந்திர", "ஒளி", "magic", "power")
+    action_words = ("போர்", "தாக்கு", "வாள்", "அடி", "சண்டை", "fight", "attack")
+    suspense_words = ("ரகசிய", "இருள்", "மர்ம", "shadow", "secret")
+
+    for scene_index, boundary in enumerate(boundaries[1:-1], start=1):
+        cue = cues[min(scene_index, len(cues) - 1)].lower()
         start = round(boundary * rate / 24)
         end = min(frames, start + effect_frames)
+        kind = ("magic" if any(word in cue for word in magic_words) else
+                "action" if any(word in cue for word in action_words) else
+                "suspense" if any(word in cue for word in suspense_words) else
+                "whoosh")
         for sample_index in range(start, end):
-            phase = (sample_index - start) / effect_frames
+            pos = sample_index - start
+            phase = pos / effect_frames
             envelope = math.sin(math.pi * phase) ** 1.5
             noise = rng.uniform(-1.0, 1.0)
-            low_thump = math.sin(2 * math.pi * (78 - 34 * phase) *
-                                 (sample_index - start) / rate)
-            effects[sample_index] += envelope * (0.075 * noise + 0.035 * low_thump)
+            sweep = math.sin(2 * math.pi * (360 + 680 * phase) * pos / rate)
+            thump = math.sin(2 * math.pi * (92 - 42 * phase) * pos / rate)
+            if kind == "magic":
+                effect = 0.10 * sweep + 0.035 * noise
+            elif kind == "action":
+                effect = 0.18 * thump + 0.055 * noise
+            elif kind == "suspense":
+                effect = 0.12 * thump + 0.025 * noise
+            else:
+                effect = 0.15 * noise + 0.035 * thump
+            effects[sample_index] += envelope * effect
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(path), "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(rate)
-        block = bytearray()
+    def write_mono(path: Path, values) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            block = bytearray()
+            for value in values:
+                sample = max(-0.95, min(0.95, value))
+                block.extend(struct.pack("<h", int(sample * 32767)))
+                if len(block) >= 65536:
+                    out.writeframesraw(block)
+                    block.clear()
+            if block:
+                out.writeframesraw(block)
+
+    def music_samples():
+        chords = (
+            (110.00, 130.81, 164.81),
+            (98.00, 123.47, 146.83),
+            (82.41, 110.00, 130.81),
+            (98.00, 130.81, 164.81),
+        )
         for index in range(frames):
             t = index / rate
-            # Soft original harmonic pad; kept well below narration level.
-            bed = (
-                0.018 * math.sin(2 * math.pi * 110.0 * t)
-                + 0.012 * math.sin(2 * math.pi * 164.81 * t)
-                + 0.009 * math.sin(2 * math.pi * 220.0 * t)
+            chord_position = t / 8.0
+            chord_index = int(chord_position) % len(chords)
+            blend = min(1.0, max(0.0, (chord_position % 1.0 - 0.82) / 0.18))
+            current, following = chords[chord_index], chords[(chord_index + 1) % len(chords)]
+            pad = sum(math.sin(2 * math.pi * frequency * t)
+                      for frequency in current) / 3
+            next_pad = sum(math.sin(2 * math.pi * frequency * t)
+                           for frequency in following) / 3
+            pulse_phase = t % 1.6
+            pulse = max(0.0, 1.0 - pulse_phase / 0.30)
+            yield 0.085 * ((1.0 - blend) * pad + blend * next_pad) + (
+                0.018 * pulse * math.sin(2 * math.pi * 55.0 * t)
             )
-            value = max(-0.95, min(0.95, bed + effects[index]))
-            block.extend(struct.pack("<h", int(value * 32767)))
-            if len(block) >= 65536:
-                out.writeframesraw(block)
-                block.clear()
-        if block:
-            out.writeframesraw(block)
+
+    write_mono(music_path, music_samples())
+    write_mono(effects_path, effects)
+
+
 
 
 def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
@@ -370,24 +412,28 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             not is_full_episode
             and os.getenv("CT_V14_REEL_SOUND_DESIGN_ENABLED", "true").lower() == "true"
         )
-        sound_path = work / "sound_design.wav"
+        music_path = work / "music_bed.wav"
+        effects_path = work / "scene_effects.wav"
         if sound_design_enabled:
-            _create_reel_sound_design(sound_path, boundaries)
+            _create_reel_sound_design(music_path, effects_path, boundaries, cues)
         if voiced:
             inputs.extend(["-i", "narration.wav"])
             voice_index = len(cues)
             if sound_design_enabled:
-                inputs.extend(["-i", sound_path.name])
-                sound_index = voice_index + 1
+                inputs.extend(["-i", music_path.name, "-i", effects_path.name])
+                music_index = voice_index + 1
+                effects_index = voice_index + 2
                 filters.append(
                     f"[{voice_index}:a]highpass=f=65,"
                     "loudnorm=I=-17:TP=-1.5:LRA=8,"
                     "pan=stereo|c0=c0|c1=c0[voice_src];"
                     "[voice_src]asplit=2[voice_sc][voice_mix];"
-                    f"[{sound_index}:a]volume=0.65,pan=stereo|c0=c0|c1=c0[bed];"
-                    "[bed][voice_sc]sidechaincompress=threshold=0.025:ratio=6:"
-                    "attack=25:release=450[ducked];"
-                    "[ducked][voice_mix]amix=inputs=2:duration=first:weights='1 1',"
+                    f"[{music_index}:a]volume=1.5,pan=stereo|c0=c0|c1=c0[music];"
+                    "[music][voice_sc]sidechaincompress=threshold=0.04:ratio=3:"
+                    "attack=30:release=650[ducked_music];"
+                    f"[{effects_index}:a]volume=1.0,pan=stereo|c0=c0|c1=c0[sfx];"
+                    "[ducked_music][sfx]amix=inputs=2:duration=first:weights='1 1'[bed_sfx];"
+                    "[bed_sfx][voice_mix]amix=inputs=2:duration=first:weights='1 1',"
                     "loudnorm=I=-16:TP=-1.5:LRA=8[aout]"
                 )
                 audio = ["-map", "[aout]", "-ar", "48000",

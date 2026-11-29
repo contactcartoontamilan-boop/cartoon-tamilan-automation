@@ -326,8 +326,35 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
 
     title = " ".join(story["title"].split())
     number = story.get("episode_number")
+    if not number:
+        match = re.search(
+            r"(?i)(?:episode|ep|part|எபிசோடு|பகுதி)[\s._:-]*(\d+)", title
+        )
+        if match:
+            number = match.group(1)
     label = f"எபிசோடு {number}" if number else "தமிழ்க் கதை"
     opening = title if len(title) <= 70 else label
+    series_source = str(
+        story.get("series_title") or story.get("series_name") or story.get("series")
+        or story.get("slug") or story.get("link") or title
+    ).strip()
+    if "://" in series_source:
+        series_source = series_source.rstrip("/").rsplit("/", 1)[-1]
+    series_name = re.sub(
+        r"(?i)(?:[-_ ]+(?:episode|ep|part|எபிசோடு|பகுதி)[-_ ]*\d+.*)$", "",
+        series_source,
+    ).replace("-", " ").replace("_", " ").strip() or title
+    series_name = " ".join(series_name.split())
+    palettes = (
+        ("#102A43", "#65D6C4"),
+        ("#2C1E4A", "#C6A8FF"),
+        ("#45202A", "#FFB86B"),
+        ("#163B5C", "#7DD3FC"),
+        ("#34351D", "#E9D66B"),
+    )
+    series_digest = hashlib.sha256(series_name.casefold().encode("utf-8")).digest()
+    series_color, series_accent = palettes[series_digest[0] % len(palettes)]
+    episode_badge = label
     source_text = str(narration_text or story.get("summary") or "").strip()
     if not source_text:
         raise ValueError("No story text available for voice-over")
@@ -341,8 +368,12 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
         last_stop = max(excerpt.rfind(mark) for mark in (". ", "! ", "? ", "… ", "। "))
         if last_stop >= max_chars // 2:
             excerpt = excerpt[:last_stop + 1]
-        cues = [opening, *_split_cues(excerpt, 150),
-                f"{label} · முழு எபிசோடைப் படிக்கவும்\nCartoonTamilan.in"]
+        cues = [
+            opening,
+            *_split_cues(excerpt, 150),
+            "முழுக் கதையைப் படிக்க: CartoonTamilan.in\n"
+            "முழு வீடியோ: CartoonTamilan Official YouTube Channel",
+        ]
 
     folder.mkdir(parents=True, exist_ok=True)
     frame_width, frame_height = output_size or (
@@ -381,20 +412,48 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             with Image.open(image) as source:
                 frame = source.convert("RGB")
             draw = ImageDraw.Draw(frame)
+            if index == 0:
+                # Keep the artwork visible; give every series a consistent accent
+                # and identify this episode with a small opening badge.
+                draw.rounded_rectangle(
+                    (38, 28, frame_width - 38, 104), radius=18, fill=series_color
+                )
+                draw.rounded_rectangle(
+                    (38, 28, 51, 104), radius=6, fill=series_accent
+                )
+                badge_text = f"{series_name[:34]}  ·  {episode_badge}"
+                badge_font = None
+                for badge_size in range(25, 15, -1):
+                    candidate_font = ImageFont.truetype(
+                        str(font), badge_size, layout_engine=ImageFont.Layout.RAQM
+                    )
+                    if draw.textbbox((0, 0), badge_text, font=candidate_font)[2] <= frame_width - 130:
+                        badge_font = candidate_font
+                        break
+                if badge_font is None:
+                    badge_text = f"{series_name[:22]}  ·  {episode_badge}"
+                    badge_font = ImageFont.truetype(
+                        str(font), 16, layout_engine=ImageFont.Layout.RAQM
+                    )
+                draw.text((70, 66), badge_text, font=badge_font,
+                          anchor="lm", fill="white")
             display_caption = " ".join(
                 part.strip() for part in cue.splitlines() if part.strip()
             )
             display_caption = re.sub(r"\\s+", " ", display_caption).strip()
-            for size in range(38, 23, -2):
+            cta_card = not is_full_episode and index == len(cues) - 1
+            max_caption_lines = 3 if cta_card else 2
+            font_sizes = range(34, 19, -2) if cta_card else range(38, 23, -2)
+            for size in font_sizes:
                 face = ImageFont.truetype(str(font), size, layout_engine=ImageFont.Layout.RAQM)
                 try:
                     lines = lines_for(draw, display_caption, face, frame_width - 110)
                 except ValueError:
                     continue
-                if len(lines) <= 2:
+                if len(lines) <= max_caption_lines:
                     break
-            if len(lines) > 2:
-                lines = lines[:2]
+            if len(lines) > max_caption_lines:
+                lines = lines[:max_caption_lines]
                 lines[-1] = lines[-1].rstrip(" ,;:.") + "…"
             step = sum(face.getmetrics()) + 2
             box_bottom = frame_height - 36
@@ -595,18 +654,20 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 ),
                 "reel_caption": (
                     f"{title} | Tamil Story Reel\n\n"
-                    f"இந்த அத்தியாயத்தின் காட்சிகளைப் பாருங்கள். முழு கதை: {story_url}\n"
-                    "Discover original Tamil stories at CartoonTamilan.in.\n\n"
+                    f"முழுக் கதையைப் படிக்க: {story_url}\n"
+                    "முழு வீடியோவைப் பார்க்க: CartoonTamilan Official YouTube Channel\n\n"
                     "#TamilStories #TamilReels #TamilAnime #CartoonTamilan"
                 ),
                 "instagram_video_caption": (
                     f"{title} | Tamil Story Video\n\n"
-                    f"முழு அத்தியாயம்: {story_url}\n"
+                    f"முழுக் கதையைப் படிக்க: {story_url}\n"
+                    "முழு வீடியோவைப் பார்க்க: CartoonTamilan Official YouTube Channel\n"
                     "#TamilStories #TamilAnime #CartoonTamilan"
                 ),
                 "youtube_short_caption": (
                     f"{title} | Tamil Story Short\n\n"
-                    f"முழு அத்தியாயம்: {story_url}\n"
+                    f"முழுக் கதையைப் படிக்க: {story_url}\n"
+                    "முழு episode video: CartoonTamilan Official YouTube Channel\n"
                     "#TamilStories #YouTubeShorts #TamilStory"
                 ),
                 "voice_file": str(Path(video_rel).with_name("narration.wav")) if voiced else None,

@@ -97,8 +97,8 @@ def refresh_hourly_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
     if success_at:
         try:
             previous = datetime.fromisoformat(success_at).astimezone(IST)
-            if previous.date() == now.date():
-                return {"enabled": True, "status": "already_refreshed_today"}
+            if timedelta(0) <= now - previous < timedelta(hours=1):
+                return {"enabled": True, "status": "already_refreshed_this_hour"}
         except ValueError:
             pass
     attempted_at = state.get("attempted_at")
@@ -188,8 +188,7 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
         if platform in ALLOWED and owned_story_url(url):
             grouped.setdefault(url, set()).add(platform)
 
-    # Keep each series on a stable daily release slot; new series use 10:00, 14:00, 18:00 IST.
-    release_times = ("10:00", "14:00", "18:00")
+    # Reserve one future IST hour per story; all platform jobs for a story share that slot.
     preview_path = Path(outdir) / "image_post_preview.json"
     episode_meta = {}
     if preview_path.is_file():
@@ -230,35 +229,18 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
     def next_series_slot(url):
         meta = episode_meta.get(url, {})
         key = str(meta.get("series_key") or url)
-        prior = [datetime.fromisoformat(job["scheduled_at"]).astimezone(IST)
-                 for job in jobs if job.get("scheduled_at") and (
-                     job.get("series_key") == key
-                     or episode_meta.get(str(job.get("story_url") or ""), {}).get("series_key") == key
-                 )]
         now_local = datetime.now(IST)
-        if prior:
-            prior.sort()
-            slot_time = prior[-1].strftime("%H:%M")
-            day = max(now_local.date(), prior[-1].date() + timedelta(days=1))
-            candidate = datetime.fromisoformat(f"{day.isoformat()}T{slot_time}:00+05:30")
-        else:
-            occupied_today = {
-                datetime.fromisoformat(job["scheduled_at"]).astimezone(IST).strftime("%H:%M")
-                for job in jobs
-                if datetime.fromisoformat(job["scheduled_at"]).astimezone(IST).date() == now_local.date()
-            }
-            slot_time = next((value for value in release_times if value not in occupied_today), release_times[0])
-            day = now_local.date()
-            candidate = datetime.fromisoformat(f"{day.isoformat()}T{slot_time}:00+05:30")
-            if candidate <= now_local:
-                future = [value for value in release_times if value > now_local.strftime("%H:%M")]
-                if future:
-                    candidate = datetime.fromisoformat(
-                        f"{day.isoformat()}T{future[0]}:00+05:30")
-                else:
-                    day += timedelta(days=1)
-                    candidate = datetime.fromisoformat(
-                        f"{day.isoformat()}T{release_times[0]}:00+05:30")
+        candidate = _next_hourly_slot(now_local)
+        occupied_hours = set()
+        for job in jobs:
+            try:
+                scheduled = datetime.fromisoformat(job["scheduled_at"]).astimezone(IST)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if scheduled > now_local:
+                occupied_hours.add(scheduled.strftime("%Y-%m-%dT%H"))
+        while candidate.strftime("%Y-%m-%dT%H") in occupied_hours:
+            candidate += timedelta(hours=1)
         return candidate, key, meta
 
     added = 0

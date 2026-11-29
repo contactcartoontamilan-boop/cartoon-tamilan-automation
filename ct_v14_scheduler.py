@@ -208,11 +208,32 @@ def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
             except (OSError, json.JSONDecodeError):
                 continue
 
+    # Backfill series identity for episodes already present in older schedules.
+    catalog_path = Path("data/v14_episode_catalog.json")
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        for series_url, entry in catalog.get("stories", {}).items():
+            series_key = str(entry.get("parent_url") or series_url)
+            series_title = str(entry.get("title") or "")
+            for episode in entry.get("episodes", {}).values():
+                episode_url = str(episode.get("link") or "")
+                if episode_url:
+                    episode_meta.setdefault(episode_url, {
+                        "series_key": series_key,
+                        "series_title": series_title or str(episode.get("parent_title") or ""),
+                        "episode_number": episode.get("episode_number"),
+                    })
+    except (OSError, json.JSONDecodeError):
+        pass
+
     def next_series_slot(url):
         meta = episode_meta.get(url, {})
         key = str(meta.get("series_key") or url)
         prior = [datetime.fromisoformat(job["scheduled_at"]).astimezone(IST)
-                 for job in jobs if job.get("series_key") == key and job.get("scheduled_at")]
+                 for job in jobs if job.get("scheduled_at") and (
+                     job.get("series_key") == key
+                     or episode_meta.get(str(job.get("story_url") or ""), {}).get("series_key") == key
+                 )]
         now_local = datetime.now(IST)
         if prior:
             prior.sort()

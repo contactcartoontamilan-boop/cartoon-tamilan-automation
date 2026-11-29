@@ -378,21 +378,28 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             with Image.open(image) as source:
                 frame = source.convert("RGB")
             draw = ImageDraw.Draw(frame)
-            for size in range(44, 25, -2):
+            display_caption = " ".join(
+                part.strip() for part in cue.splitlines() if part.strip()
+            )
+            display_caption = re.sub(r"\\s+", " ", display_caption).strip()
+            for size in range(38, 23, -2):
                 face = ImageFont.truetype(str(font), size, layout_engine=ImageFont.Layout.RAQM)
                 try:
-                    lines = [line for paragraph in cue.splitlines()
-                             for line in lines_for(draw, paragraph, face, frame_width - 110)]
+                    lines = lines_for(draw, display_caption, face, frame_width - 110)
                 except ValueError:
                     continue
-                step = sum(face.getmetrics()) + 5
-                if len(lines) * step <= frame_height // 2:
+                if len(lines) <= 2:
                     break
-            else:
-                raise ValueError("Caption exceeds the safe reading area")
-            top = frame_height - 90 - step * len(lines)
-            draw.rounded_rectangle((38, top-18, frame_width-38, frame_height-70),
-                                   radius=18, fill="#101827")
+            if len(lines) > 2:
+                lines = lines[:2]
+                lines[-1] = lines[-1].rstrip(" ,;:.") + "…"
+            step = sum(face.getmetrics()) + 2
+            box_bottom = frame_height - 36
+            box_height = step * len(lines) + 24
+            box_top = max(12, box_bottom - box_height)
+            draw.rounded_rectangle((38, box_top, frame_width-38, box_bottom),
+                                   radius=16, fill="#101827")
+            top = box_top + 12
             for line in lines:
                 draw.text((frame_width // 2, top), line, font=face,
                           anchor="ma", fill="white")

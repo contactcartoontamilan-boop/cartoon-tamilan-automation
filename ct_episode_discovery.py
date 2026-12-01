@@ -10,7 +10,7 @@ import json
 import os
 import re
 from pathlib import Path
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -20,15 +20,16 @@ from v12_story_reader import HOSTS, _get_html, extract_chapter_text
 
 STATE_PATH = Path("data/v14_episode_catalog.json")
 EPISODE_PATH = re.compile(r"/(?:chapter|episode|part-)/", re.IGNORECASE)
-NUMBER = re.compile(r"(?:episode|chapter|ep)[-_ ]*(\d+)", re.IGNORECASE)
+NUMBER = re.compile(r"(?:episode|chapter|part|ep|எபிசோடு|எபிசோட்|அத்தியாயம்|பகுதி|பாகம்)[-_. :]*(\d+)", re.IGNORECASE)
 
 
 def _episode_number(url: str, label: str = "") -> int:
-    match = NUMBER.search(url) or NUMBER.search(label)
+    path = unquote(urlsplit(url).path).rstrip("/")
+    match = NUMBER.search(label) or NUMBER.search(path)
     if match:
         return int(match.group(1))
-    digits = re.findall(r"\d+", urlsplit(url).path)
-    return int(digits[-1]) if digits else 0
+    suffix = re.search(r"[-_](\d+)$", path)
+    return int(suffix.group(1)) if suffix else 0
 
 
 def _episode_links(html: str, base_url: str) -> list[dict]:
@@ -193,3 +194,95 @@ def discover_episode_posts(limit=30, session=None, state_path=STATE_PATH) -> lis
         str(item.get("parent_title", "")).casefold(),
         str(item.get("link", ""))))
     return result
+
+
+def canonical_story(url):
+    """WordPress uses both escaped and unescaped Tamil URLs in its listings."""
+    parts = urlsplit(url)
+    path = quote(unquote(parts.path).rstrip("/"), safe="/-._~")
+    return f"https://{parts.hostname.removeprefix('www.')}{path}/"
+
+
+def _catalogue(http):
+    return [row for row in discover(limit=60, session=http)
+            if re.fullmatch(r"/novel/[^/]+/?", urlsplit(row["link"]).path)]
+
+
+def _listed_chapters(novel, http):
+    from ct_v14_story_ingest import _safe_owned_chapter_url, _same_story_chapter_path
+
+    page = BeautifulSoup(_get_html(novel["link"], http), "html.parser")
+    candidates = {}
+    for anchor in page.select("a[href]"):
+        url = urldefrag(urljoin(novel["link"], anchor["href"]))[0]
+        if not _safe_owned_chapter_url(url) or not urlsplit(url).path.startswith("/chapter/"):
+            continue
+        in_list = anchor.find_parent(class_=re.compile(r"(?:^chapter-box$|chapter-cards|^ct-universe-chapters$)"))
+        if not in_list and not _same_story_chapter_path(novel["link"], url):
+            continue
+        number = _episode_number(url, anchor.get_text(" ", strip=True))
+        if number > 0:
+            candidates.setdefault(number, {})[canonical_story(url)] = url
+    return {n: next(iter(matches.values())) for n, matches in candidates.items() if len(matches) == 1}
+
+
+def _read_episode(novel, number, url, http):
+    chapter = _get_html(url, http)
+    title = _title(chapter, "")
+    title_number = NUMBER.search(title)
+    if not title or (title_number and int(title_number.group(1)) != number):
+        raise ValueError("Chapter heading conflicts with its listed episode number")
+    text = extract_chapter_text(chapter, limit_chars=5000)
+    if len(text) < 120:
+        raise ValueError("No readable chapter text found")
+    return {"title": title, "link": url, "kind": "story", "content_type": "episode",
+            "parent_title": novel["title"], "parent_url": canonical_story(novel["link"]),
+            "episode_number": number, "summary": text[:320].rsplit(" ", 1)[0],
+            "evidence": "owned_series_chapter_list"}
+
+
+def next_feed_episode(usage, reserved_url=None, session=None):
+    http = session or requests
+    candidates = []
+    for novel in _catalogue(http):
+        try:
+            chapters = _listed_chapters(novel, http)
+        except (requests.RequestException, ValueError):
+            continue
+        for number, url in chapters.items():
+            key = canonical_story(url)
+            if reserved_url and key != canonical_story(reserved_url):
+                continue
+            candidates.append((usage.get(key, 0), number, novel["link"], url, novel))
+    for _, n, _, url, novel in sorted(candidates, key=lambda row: row[:4]):
+        try:
+            return _read_episode(novel, n, url, http)
+        except (requests.RequestException, ValueError):
+            if reserved_url:
+                raise
+    raise ValueError("No verified website chapter available for the hourly feed")
+
+
+def next_ongoing_episode(history, session=None):
+    """Pick one site's next consecutive chapter, rotating through ongoing series.
+
+    history maps canonical series URLs to episode numbers already scheduled.
+    Delivery order is tracked independently on each platform.
+    """
+    http = session or requests
+    novels = {canonical_story(row["link"]): row for row in _catalogue(http)
+              if row.get("series_status") == "ongoing"}
+    # Ties have a stable order regardless of changing popularity on the homepage.
+    for key in sorted(novels, key=lambda url: (len(history.get(url, {})), url)):
+        seen = history.get(key, set())
+        number = 1
+        while number in seen:
+            number += 1
+        novel = novels[key]
+        try:
+            url = _listed_chapters(novel, http).get(number)
+            if url:
+                return _read_episode(novel, number, url, http)
+        except (requests.RequestException, ValueError):
+            continue
+    raise ValueError("No ongoing series has an unambiguous next episode ready for delivery")

@@ -1,0 +1,173 @@
+"""Regressions for the Oracle hourly feed and ordered daily episode program."""
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import ct_episode_discovery as discovery
+import ct_v14_scheduler as scheduler
+import ct_v14_video_publish as video
+from ct_v14_oracle_setup import FLAGS, configure_flags
+
+
+def episode(series, n):
+    return {"parent_url": f"https://cartoontamilan.in/novel/{series}/", "parent_title": series,
+            "link": f"https://cartoontamilan.in/chapter/{series}-episode-{n}/",
+            "title": f"{series} Episode {n}", "episode_number": n}
+
+
+class HourlyTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.schedule, self.state = self.root / "schedule.json", self.root / "state.sqlite"
+        self.start = datetime(2026, 12, 1, tzinfo=scheduler.IST)
+        self.sends = []
+        self.sources = []
+        self.feed = 0
+        self.patches = [
+            patch.dict(os.environ, FLAGS, clear=True),
+            patch.object(scheduler, "_feed_story", side_effect=self.feed_story),
+            patch.object(scheduler, "next_ongoing_episode", side_effect=self.choose),
+            patch.object(scheduler, "_prepare_bundle", side_effect=self.prepare),
+            patch.object(scheduler, "run", side_effect=self.image_upload),
+            patch.object(scheduler, "run_video", side_effect=self.video_upload),
+            patch("ct_v14_operations.refresh_intelligence", return_value={}),
+        ]
+        for mocker in self.patches:
+            mocker.start()
+            self.addCleanup(mocker.stop)
+
+    def feed_story(self, jobs, reserved):
+        self.feed += 1
+        return episode("feed-series", self.feed), 0
+
+    def choose(self, history):
+        series = ("a", "b", "c")
+        s = min(series, key=lambda k: len(history.get(episode(k, 1)["parent_url"], set())))
+        return episode(s, len(history.get(episode(s, 1)["parent_url"], set())) + 1)
+
+    def prepare(self, folder, story, kind, platforms, cycle):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "chapter").write_text(story["link"])
+        self.sources.append((kind, story["parent_title"], story["episode_number"]))
+        return {p: ({"source_draft_id": "draft"} if kind == "feed" else {"video_sha256": "digest"})
+                for p in platforms}
+
+    def record(self, folder, args):
+        self.assertEqual((folder / "chapter").read_text(), args["story_url"])
+        self.sends.append((str(folder), args["platform"], args["story_url"]))
+
+    def image_upload(self, folder, **args):
+        self.record(folder, args)
+        self.assertEqual(args["expected_draft_id"], "draft")
+        return {"status": "completed", "results": [{"status": "published", "remote_id": "123"}]}
+
+    def video_upload(self, folder, **args):
+        self.record(folder, args)
+        self.assertEqual(args["expected_digest"], "digest")
+        if args["platform"] == "facebook_reel" and "/a-" in args["story_url"]:
+            return {"status": "needs_reconciliation", "published": False}
+        return {"status": "completed", "published": True, "remote_id": "456"}
+
+    def tick(self, delta):
+        return scheduler.process_due(self.root, self.schedule, self.state, now=self.start + delta)
+
+    def test_two_days_slots_restart_channel_isolation_and_no_replays(self):
+        for hours in range(48):
+            self.tick(timedelta(hours=hours))
+            self.assertFalse(self.tick(timedelta(hours=hours, minutes=1))["results"])
+        jobs = scheduler.read_jobs(self.schedule)
+        self.assertEqual(len(jobs), 48 * 2 + 6 * 4)
+        self.assertEqual(len(self.sends), len(set(self.sends)))
+        self.assertEqual(len(self.sends), len(jobs) - 1)  # Only Facebook/a/2 waits.
+        self.assertEqual([x[1:] for x in self.sources if x[0] == "video"],
+                         [("a",1), ("b",1), ("c",1), ("a",2), ("b",2), ("c",2)])
+        statuses = scheduler.show_status(self.schedule, self.state)["recorded"]
+        self.assertEqual(statuses["needs_reconciliation"], 1)
+        self.assertEqual(statuses["waiting_previous_episode"], 1)
+
+    def test_long_render_lock_leaves_hourly_feeds_running(self):
+        with scheduler._lock(self.schedule, "video"):
+            result = self.tick(timedelta(hours=9))
+        self.assertEqual(result["video"]["status"], "preparing")
+        self.assertEqual([j["platform"] for j in result["results"]], ["instagram", "facebook"])
+        result = self.tick(timedelta(hours=9, minutes=1))
+        self.assertEqual(result["video"]["jobs"], 4)
+        self.assertEqual(len([s for s in self.sources if s[0] == "feed"]), 1)
+
+    def test_queue_checkpoint_survives_schedule_write_failure(self):
+        with patch.object(scheduler, "_append", side_effect=OSError("schedule busy")):
+            self.assertEqual(self.tick(timedelta())["video"]["status"], "preparation_failed")
+        self.tick(timedelta(minutes=6))
+        self.assertEqual(self.feed, 1)
+        self.assertEqual(scheduler.next_ongoing_episode.call_count, 1)
+        self.assertEqual(len(scheduler.read_jobs(self.schedule)), 6)
+
+    def test_verified_old_receipt_counts_as_published_and_root_stays_compatible(self):
+        s = episode("old", 1)
+        job = dict(id="legacy", platform="facebook", scheduled_at=self.start.isoformat(),
+                   story_url=s["link"], published=False)
+        scheduler._append(self.schedule, [job])
+        prior = {"status":"already_attempted","previous_status":"published","remote_id":"123"}
+        with patch.object(scheduler, "run", return_value={"results":[prior]}) as publish, patch.dict(
+                os.environ, {"CT_V14_AUTO_SCHEDULE_QUEUE": "false"}):
+            self.assertEqual(self.tick(timedelta())["results"][0]["status"], "published")
+            self.assertEqual(publish.call_args.args[0], self.root)
+            self.assertFalse(self.tick(timedelta(minutes=2))["results"])
+
+
+class ChapterAndReceiptTests(unittest.TestCase):
+    def test_only_ongoing_and_consecutive_real_chapter(self):
+        novels = [dict(link=f"https://cartoontamilan.in/novel/{k}/", title=k, series_status=status)
+                  for k,status in (("a","ongoing"), ("b","ongoing"), ("c","completed"))]
+
+        def html(url, session):
+            if "/novel/" in url:
+                slug = url.split("/")[-2]
+                n = 2 if slug == "a" else 1
+                return (f'<div class="chapter-box"><a href="/chapter/{slug}-episode-{n}/">'
+                        f'Episode {n}</a></div><aside><a href="/chapter/other-episode-1/">Episode 1</a></aside>')
+            return '<h1>Episode 1</h1><div class="chapter-content">' + "கதையின் தொடக்கம். " * 30 + '</div>'
+
+        with patch.object(discovery, "discover", return_value=novels), patch.object(discovery, "_get_html", side_effect=html):
+            chosen = discovery.next_ongoing_episode({})
+            self.assertEqual(chosen["parent_title"], "b")
+            with self.assertRaisesRegex(ValueError, "next episode"):
+                discovery.next_ongoing_episode({novels[1]["link"]: {1}})
+        self.assertEqual(discovery._episode_number("https://cartoontamilan.in/chapter/%E0%AE%85/"), 0)
+
+    def test_facebook_processing_uses_saved_video_id_through_restart(self):
+        s = episode("a", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp) / "videos.sqlite"
+            item = dict(id="one", story_url=s["link"], video_sha256="digest", platform="facebook_reel")
+            args = dict(platform="facebook_reel", story_url=s["link"], live=True,
+                        journal=journal, episode_once=True)
+            sender = unittest.mock.Mock(return_value={"id":"789", "processing":True})
+            with patch.object(video, "_load_video", return_value=item), patch.object(video, "_require_live"), patch.object(
+                    video, "_facebook_reel_status", side_effect=["processing", "published"]) as lookup:
+                self.assertEqual(video.run(sender=sender, **args)["status"], "processing")
+                item["id"] = "rerendered"
+                self.assertFalse(video.run(sender=sender, **args)["published"])
+                self.assertTrue(video.run(sender=sender, **args)["published"])
+                self.assertEqual(video.run(sender=sender, **args)["remote_id"], "789")
+                self.assertEqual(lookup.call_count, 2)
+            sender.assert_called_once()
+
+    def test_configuration_preserves_unrelated_values_and_operator_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text("EXISTING=value\nDRY_RUN=true\nDRY_RUN=true\n")
+            configure_flags(path)
+            self.assertIn("EXISTING=value\n",path.read_text())
+            self.assertEqual(path.read_text().count("DRY_RUN="),1)
+            self.assertEqual(path.stat().st_mode & 0o777,0o600)
+            new = path.read_text().replace("DRY_RUN=false","DRY_RUN=true")
+            path.write_text(new)
+            configure_flags(path)
+            self.assertEqual(path.read_text(),new)

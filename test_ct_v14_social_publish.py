@@ -107,17 +107,16 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(self.journal.exists())
 
     def test_missing_credentials_and_live_flags_block_all(self):
-        with patch("ct_v14_social_publish._require_approved"):
+        with patch.dict("os.environ", {}, clear=True):
             with self.assertRaises(PermissionError):
                 run(self.root, live=True, confirm="PUBLISH_REVIEWED_POSTS",
                     journal=self.journal)
         self.assertFalse(self.journal.exists())
 
-    def test_missing_manual_approval_blocks_live(self):
-        with patch("ct_v14_social_publish._require_live_access"):
-            with self.assertRaises(PermissionError):
-                run(self.root, live=True, confirm="PUBLISH_REVIEWED_POSTS",
-                    journal=self.journal)
+    def test_schedule_identity_must_match_before_send(self):
+        with self.assertRaisesRegex(ValueError, "Scheduled image differs"):
+            run(self.root, platform="facebook", live=True, expected_draft_id="old-draft",
+                journal=self.journal, sender=lambda item: self.fail("Unexpected send"))
         self.assertFalse(self.journal.exists())
 
     def test_modified_image_rejected_before_any_publish(self):
@@ -139,8 +138,7 @@ class PublishTests(unittest.TestCase):
         def sender(item):
             calls.append(item["platform"])
             return {"id": str(100 + len(calls))}
-        with patch("ct_v14_social_publish._require_approved"), patch(
-                "ct_v14_social_publish._require_live_access"):
+        with patch("ct_v14_social_publish._require_live_access"):
             first = run(self.root, live=True, journal=self.journal, sender=sender)
             second = run(self.root, live=True, journal=self.journal, sender=sender)
         self.assertEqual(first["status"], "completed")
@@ -158,8 +156,7 @@ class PublishTests(unittest.TestCase):
             if item["platform"] == "instagram":
                 raise TimeoutError("simulated network timeout")
             return {"id": "12345"}
-        with patch("ct_v14_social_publish._require_approved"), patch(
-                "ct_v14_social_publish._require_live_access"):
+        with patch("ct_v14_social_publish._require_live_access"):
             first = run(self.root, live=True, journal=self.journal, sender=sender)
             second = run(self.root, live=True, journal=self.journal, sender=sender)
         self.assertEqual(first["status"], "needs_reconciliation")
@@ -173,8 +170,7 @@ class PublishTests(unittest.TestCase):
         def block_x(item, confirm):
             if item["platform"] == "x":
                 raise ValueError("X not authorized")
-        with patch("ct_v14_social_publish._require_approved"), patch(
-                "ct_v14_social_publish._require_live_access", side_effect=block_x):
+        with patch("ct_v14_social_publish._require_live_access", side_effect=block_x):
             with self.assertRaisesRegex(ValueError, "not authorized"):
                 run(self.root, live=True, journal=self.journal,
                     sender=lambda i: calls.append(i))

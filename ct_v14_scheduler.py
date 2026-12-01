@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """Oracle cron worker for automatically scheduled V14 Instagram/Facebook drafts.
 
-When CT_V14_AUTO_SCHEDULE_QUEUE=true, discovers unpublished stories in the
-queue and adds Instagram + Facebook jobs on hourly Asia/Kolkata slots. The
-publisher runs automated content and media checks before publishing.
+Plan one feed story each IST hour and three ordered episode releases per day.
+Both use the verified assets saved with their slot and the existing journals.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
+import fcntl
 import json
 import os
+import socket
 import sqlite3
-import subprocess
-import sys
 import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from ct_v14_social_publish import CONFIRMATION, load_drafts, run
+from ct_v14_social_publish import CONFIRMATION, run
+from ct_episode_discovery import canonical_story, next_feed_episode, next_ongoing_episode
+from ct_v14_video_publish import ENABLE_FLAGS, SOURCE_PLATFORMS, run as run_video
 from v12_story_reader import owned_story_url
 
 SCHEDULE = Path("data/v14_scheduled_posts.json")
@@ -27,13 +28,6 @@ STATE = Path("data/v14_scheduler.sqlite3")
 ALLOWED = {"instagram", "facebook", "x"}
 REQUIRED_IMAGE_PLATFORMS = {"instagram", "facebook"}
 VIDEO_PLATFORMS = {"instagram_reel", "instagram_story", "facebook_reel", "youtube_short", "youtube_full_episode"}
-VIDEO_SOURCE_PLATFORMS = {
-    "instagram_reels": "instagram_reel",
-    "instagram_stories": "instagram_story",
-    "facebook_reels": "facebook_reel",
-    "youtube_shorts": "youtube_short",
-    "youtube_full_episode": "youtube_full_episode",
-}
 IST = ZoneInfo("Asia/Kolkata")
 
 
@@ -70,277 +64,6 @@ def read_jobs(path: Path = SCHEDULE) -> list[dict]:
     return jobs
 
 
-def _next_hourly_slot(after: datetime) -> datetime:
-    local = after.astimezone(IST)
-    return local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-
-
-
-def refresh_hourly_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
-    """Discover a fresh owned-site story and prepare its FB/IG queue at most once per hour.
-
-    Failures are retried after one hour. A successful generation is not repeated
-    that hour, preventing repeated generation during the same hourly slot.
-    """
-    if os.getenv("CT_V14_AUTO_SCHEDULE_QUEUE", "").lower() != "true":
-        return {"enabled": False, "status": "disabled"}
-
-    marker = Path("data/v14_hourly_queue_refresh.json")
-    now = datetime.now(IST)
-    state = {}
-    if marker.is_file():
-        try:
-            state = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            state = {}
-    success_at = state.get("success_at")
-    if success_at:
-        try:
-            previous = datetime.fromisoformat(success_at).astimezone(IST)
-            if timedelta(0) <= now - previous < timedelta(hours=1):
-                return {"enabled": True, "status": "already_refreshed_this_hour"}
-        except ValueError:
-            pass
-    attempted_at = state.get("attempted_at")
-    if attempted_at:
-        try:
-            previous = datetime.fromisoformat(attempted_at)
-            if previous.tzinfo is not None and now - previous < timedelta(hours=1):
-                return {"enabled": True, "status": "retry_wait"}
-        except ValueError:
-            pass
-
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    state["attempted_at"] = now.isoformat()
-    temp = marker.with_suffix(marker.suffix + ".tmp")
-    temp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
-    temp.replace(marker)
-    try:
-        completed = subprocess.run(
-            [sys.executable, "ct_v14_social_queue.py", "create-and-prepare",
-             "--limit", "3", "--outdir", outdir,
-             "--exclude-scheduled-from", str(schedule_path),
-             "--recycle-scheduled"],
-            check=False, capture_output=True, text=True, timeout=900,
-        )
-        summary = {}
-        try:
-            summary = json.loads(completed.stdout)
-        except json.JSONDecodeError:
-            for line in reversed(completed.stdout.splitlines()):
-                try:
-                    summary = json.loads(line)
-                    break
-                except json.JSONDecodeError:
-                    continue
-        if completed.returncode != 0:
-            return {"enabled": True, "status": "generation_failed",
-                    "exit_code": completed.returncode,
-                    "error_type": "QueueGenerationError",
-                    "queue_result": summary}
-        state["success_at"] = now.isoformat()
-        state["last_result"] = {
-            key: summary.get(key) for key in
-            ("status", "skipped_already_scheduled",
-             "generated_image_formats", "image_post_queue_count",
-             "multimedia_generation", "generated_media_count", "published",
-             "repost_round", "failures", "errors")
-            if key in summary
-        }
-        temp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
-        temp.replace(marker)
-        return {"enabled": True, "status": "refreshed", **state["last_result"]}
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"enabled": True, "status": "generation_failed",
-                "error_type": type(exc).__name__}
-
-
-def sync_queue(outdir: str, schedule_path: Path = SCHEDULE) -> dict:
-    """Append eligible unpublished IG+FB queue stories to daily schedule."""
-    if os.getenv("CT_V14_AUTO_SCHEDULE_QUEUE", "").lower() != "true":
-        return {"enabled": False, "added": 0}
-    queue_path = Path(outdir) / "social_queue.json"
-    if not queue_path.is_file():
-        return {"enabled": True, "added": 0, "status": "queue_not_ready"}
-
-    queue = json.loads(queue_path.read_text(encoding="utf-8"))
-    if (not isinstance(queue, dict) or queue.get("published") is not False
-            or queue.get("live_publishing") is not False
-            or not isinstance(queue.get("image_post_queue"), list)):
-        raise ValueError("Only an unpublished V14 queue is accepted")
-
-    if schedule_path.exists():
-        jobs = read_jobs(schedule_path)
-        payload = json.loads(schedule_path.read_text(encoding="utf-8"))
-    else:
-        jobs = []
-        payload = {"version": 14, "published": False, "jobs": []}
-    existing = {job["id"] for job in jobs}
-    try:
-        repost_round = max(0, int(queue.get("repost_round", 0)))
-    except (TypeError, ValueError):
-        raise ValueError("Queue repost_round must be a non-negative integer")
-
-    grouped = {}
-    for draft in queue["image_post_queue"]:
-        platform, url = draft.get("platform"), draft.get("story_url")
-        if platform in ALLOWED and owned_story_url(url):
-            grouped.setdefault(url, set()).add(platform)
-
-    # Reserve one future IST hour per story; all platform jobs for a story share that slot.
-    preview_path = Path(outdir) / "image_post_preview.json"
-    episode_meta = {}
-    if preview_path.is_file():
-        preview = json.loads(preview_path.read_text(encoding="utf-8"))
-        for rel in preview.get("story_manifests", []):
-            manifest_path = (Path(outdir) / rel).resolve()
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                story = manifest.get("story", {})
-                episode_meta[str(story.get("link") or "")] = {
-                    "series_key": str(story.get("parent_url") or story.get("parent_title")
-                                      or story.get("series_title") or story.get("link") or ""),
-                    "series_title": str(story.get("parent_title") or story.get("series_title")
-                                        or story.get("title") or ""),
-                    "episode_number": story.get("episode_number"),
-                }
-            except (OSError, json.JSONDecodeError):
-                continue
-
-    # Backfill series identity for episodes already present in older schedules.
-    catalog_path = Path("data/v14_episode_catalog.json")
-    try:
-        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-        for series_url, entry in catalog.get("stories", {}).items():
-            series_key = str(entry.get("parent_url") or series_url)
-            series_title = str(entry.get("title") or "")
-            for episode in entry.get("episodes", {}).values():
-                episode_url = str(episode.get("link") or "")
-                if episode_url:
-                    episode_meta.setdefault(episode_url, {
-                        "series_key": series_key,
-                        "series_title": series_title or str(episode.get("parent_title") or ""),
-                        "episode_number": episode.get("episode_number"),
-                    })
-    except (OSError, json.JSONDecodeError):
-        pass
-
-    def next_series_slot(url):
-        meta = episode_meta.get(url, {})
-        key = str(meta.get("series_key") or url)
-        now_local = datetime.now(IST)
-        candidate = _next_hourly_slot(now_local)
-        occupied_hours = set()
-        for job in jobs:
-            try:
-                scheduled = datetime.fromisoformat(job["scheduled_at"]).astimezone(IST)
-            except (KeyError, TypeError, ValueError):
-                continue
-            if scheduled > now_local:
-                occupied_hours.add(scheduled.strftime("%Y-%m-%dT%H"))
-        while candidate.strftime("%Y-%m-%dT%H") in occupied_hours:
-            candidate += timedelta(hours=1)
-        return candidate, key, meta
-
-    added = 0
-    story_slots = {}
-    for story_url in grouped:
-        if not REQUIRED_IMAGE_PLATFORMS.issubset(grouped[story_url]):
-            continue
-        platforms = ["instagram", "facebook"]
-        if (os.getenv("CT_V14_ENABLE_X", "").lower() == "true"
-                and "x" in grouped[story_url]):
-            platforms.append("x")
-        try:
-            items = {
-                platform: load_drafts(outdir, platform=platform, story_url=story_url)[0]
-                for platform in platforms
-            }
-        except (PermissionError, ValueError, FileNotFoundError):
-            # Invalid queue items are skipped; there is no manual approval gate.
-            continue
-
-        slot, series_key, meta = next_series_slot(story_url)
-        new_jobs = []
-        for platform in platforms:
-            draft = items[platform]
-            base_job_id = "v14-" + platform + "-" + draft["id"]
-            job_id = base_job_id if repost_round == 0 else base_job_id + "-r" + str(repost_round)
-            if job_id not in existing:
-                new_jobs.append({
-                    "id": job_id,
-                    "platform": platform,
-                    "story_url": story_url,
-                    "series_key": series_key,
-                    "series_title": meta.get("series_title"),
-                    "episode_number": meta.get("episode_number"),
-                    "scheduled_at": slot.isoformat(),
-                    "published": False,
-                    "source_draft_id": draft["id"],
-                    "repost_round": repost_round,
-                })
-        if new_jobs:
-            jobs.extend(new_jobs)
-            existing.update(job["id"] for job in new_jobs)
-            added += len(new_jobs)
-            story_slots[story_url] = new_jobs[0]["scheduled_at"]
-
-    # Add opted-in video formats for the same old website story.
-    for video in queue.get("reel_short_requirements", []):
-        if not isinstance(video, dict) or video.get("published") is not False:
-            continue
-        if video.get("status") != "draft_video_ready_review" or not video.get("video_file"):
-            continue
-        story_url = video.get("story_url")
-        platform = VIDEO_SOURCE_PLATFORMS.get(video.get("platform"))
-        if platform is None or not owned_story_url(story_url):
-            continue
-        enable_flag = {
-            "instagram_reel": "CT_V14_ENABLE_INSTAGRAM_REELS",
-            "instagram_story": "CT_V14_ENABLE_INSTAGRAM_STORIES",
-            "facebook_reel": "CT_V14_ENABLE_FACEBOOK_REELS",
-            "youtube_short": "CT_V14_ENABLE_YOUTUBE_SHORTS",
-            "youtube_full_episode": "CT_V14_ENABLE_YOUTUBE_LONG_VIDEO",
-        }[platform]
-        if os.getenv(enable_flag, "").lower() != "true":
-            continue
-        digest = str(video.get("video_sha256") or "")
-        if not digest:
-            continue
-        video_job_id = "v14-" + platform + "-" + hashlib.sha256(
-            (story_url + "\n" + digest).encode("utf-8")
-        ).hexdigest()[:24]
-        if repost_round > 0:
-            video_job_id += "-r" + str(repost_round)
-        if video_job_id in existing:
-            continue
-        scheduled_at = story_slots.get(story_url)
-        if not scheduled_at:
-            matching = next((job for job in jobs
-                             if job.get("story_url") == story_url
-                             and job.get("platform") in ALLOWED), None)
-            scheduled_at = matching["scheduled_at"] if matching else next_series_slot(story_url)[0].isoformat()
-        jobs.append({
-            "id": video_job_id, "platform": platform, "story_url": story_url,
-            "scheduled_at": scheduled_at, "published": False,
-            "video_platform": video.get("platform"),
-            "video_sha256": digest,
-            "repost_round": repost_round,
-        })
-        existing.add(video_job_id)
-        added += 1
-
-    payload["jobs"] = jobs
-    schedule_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = schedule_path.with_suffix(schedule_path.suffix + ".tmp")
-    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
-    temp.replace(schedule_path)
-    return {"enabled": True, "added": added, "scheduled_jobs": len(jobs)}
-
-
 def init_state(path: Path = STATE) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=30)
@@ -348,107 +71,315 @@ def init_state(path: Path = STATE) -> sqlite3.Connection:
         job_id TEXT PRIMARY KEY, status TEXT NOT NULL,
         updated_at TEXT NOT NULL, detail TEXT
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS preparation (
+        slot TEXT PRIMARY KEY, story TEXT, attempted_at TEXT NOT NULL, message TEXT
+    )""")
     db.commit()
     return db
 
 
-def process_due(outdir: str, schedule_path: Path = SCHEDULE,
-                state_path: Path = STATE) -> dict:
-    """Publish due drafts before refreshing the queue they depend on.
-
-    Queue refreshes replace the active verified queue. Running them before due
-    jobs made those jobs fail verification at the top of each hour.
-    """
-    now = datetime.now(timezone.utc)
-    results = []
-
-    # Deliver from the current verified queue first. The upcoming refresh below
-    # prepares the next slot only after the current slot has been handled.
-    if schedule_path.exists():
-        jobs = read_jobs(schedule_path)
-        db = init_state(state_path)
+@contextmanager
+def _lock(path, name, *, wait=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + "." + name + ".lock").open("a") as handle:
         try:
-            for job in jobs:
-                due = datetime.fromisoformat(job["scheduled_at"]).astimezone(timezone.utc)
-                if due > now:
-                    continue
-                row = db.execute("SELECT status FROM jobs WHERE job_id=?", (job["id"],)).fetchone()
-                if row:
-                    results.append({"id": job["id"], "status": row[0]})
-                    continue
-                result = None
-                try:
-                    if job["platform"] in VIDEO_PLATFORMS:
-                        from ct_v14_video_publish import run as run_video
-                        result = run_video(
-                            outdir, platform=job["platform"],
-                            story_url=job["story_url"], live=True,
-                            confirm=CONFIRMATION,
-                            delivery_cycle=int(job.get("repost_round", 0)),
-                        )
-                    else:
-                        result = run(outdir, platform=job["platform"],
-                                     story_url=job["story_url"], live=True,
-                                     confirm=CONFIRMATION,
-                                     delivery_cycle=int(job.get("repost_round", 0)))
-                    statuses = [item.get("status") for item in result.get("results", [])]
-                    if job["platform"] in VIDEO_PLATFORMS:
-                        status = ("published" if result.get("status") == "completed"
-                                  and result.get("published") is True
-                                  else "needs_reconciliation")
-                    else:
-                        status = ("published" if result.get("status") == "completed"
-                                  and statuses and all(s == "published" for s in statuses)
-                                  else "needs_reconciliation")
-                    detail = json.dumps(result, ensure_ascii=False)
-                except Exception as exc:
-                    message = str(exc)
-                    if type(exc).__name__ in {"PermissionError", "ValueError", "FileNotFoundError"}:
-                        result_row = {"id": job["id"], "status": "blocked",
-                                      "error_type": type(exc).__name__, "message": message}
-                        # A queue mismatch is permanent for this stale scheduled
-                        # draft; persist it so it does not block future hourly work.
-                        stale_queue = any(marker in message for marker in (
-                            "Requested story is not in the verified queue",
-                            "Expected exactly one draft for ",
-                            "Expected exactly one queued video for this platform and story",
-                        ))
-                        if stale_queue:
-                            detail = json.dumps(result_row, ensure_ascii=False)
-                            db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)",
-                                       (job["id"], "blocked",
-                                        datetime.now(timezone.utc).isoformat(), detail))
-                            db.commit()
-                        results.append(result_row)
-                        continue
-                    # An unknown error may have reached Meta; never auto-retry it.
-                    status = "needs_reconciliation"
-                    detail = type(exc).__name__
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
-                db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)",
-                           (job["id"], status, datetime.now(timezone.utc).isoformat(), detail))
+
+def _jobs(path):
+    return read_jobs(path) if path.exists() else []
+
+
+def _append(path, new):
+    # Feed and long video preparation can finish in different cron processes.
+    with _lock(path, "schedule", wait=True):
+        payload = (json.loads(path.read_text()) if path.exists()
+                   else {"version": 14, "published": False, "jobs": []})
+        ids = {j["id"] for j in _jobs(path)}
+        payload["jobs"].extend(j for j in new if j["id"] not in ids)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+
+def _slot_key(kind, when):
+    return f"batches/{kind}/{when:%Y-%m-%d/%H}"
+
+
+def _episode_history(jobs):
+    history = {}
+    for job in jobs:
+        if job.get("program") == "video":
+            history.setdefault(job["series_key"], set()).add(job["episode_number"])
+    return history
+
+
+def _feed_story(jobs, reserved):
+    usage = {}
+    for job in jobs:
+        if job["platform"] in REQUIRED_IMAGE_PLATFORMS:
+            key = canonical_story(job["story_url"])
+            usage[key] = max(usage.get(key, 0), int(job.get("repost_round", 0)) + 1)
+    story = next_feed_episode(usage, reserved["story_url"] if reserved else None)
+    cycle = (int(reserved.get("repost_round", 0)) if reserved
+             else usage.get(canonical_story(story["link"]), 0))
+    return story, cycle
+
+
+def _prepare_bundle(folder, story, kind, platforms, cycle):
+    from ct_v14_image_post import prepare_image_posts
+    from ct_v14_social_queue import prepare_social_queue
+
+    # A verified queue is the final on-disk checkpoint before the schedule commit.
+    index = folder / "social_queue.json"
+    if index.is_file():
+        queue = json.loads(index.read_text(encoding="utf-8"))
+    else:
+        preview = prepare_image_posts(outdir=folder, story=story, repost_round=cycle)
+        if preview["stories_prepared"] != 1:
+            failures = preview.get("failures") or []
+            raise ValueError(failures[0]["reason"] if failures else "No episode artwork prepared")
+        if kind == "video":
+            from ct_v14_hourly_media import prepare_hourly_media
+            if os.getenv("CT_V14_LOCAL_VOICE_ENABLED", "true").lower() != "true":
+                raise ValueError("Daily episode videos require narration")
+            media = prepare_hourly_media(folder)
+            if media.get("generated_media_count") != 1:
+                failures = media.get("errors") or []
+                raise ValueError(str(failures[0] if failures else media["status"])[:350])
+        queue = prepare_social_queue(folder, repost_round=cycle)
+    items = {}
+    for platform in platforms:
+        video = platform in VIDEO_PLATFORMS
+        rows = queue["reel_short_requirements" if video else "image_post_queue"]
+        source = SOURCE_PLATFORMS[platform] if video else platform
+        matches = [r for r in rows if r.get("platform") == source
+                   and r.get("story_url") == story["link"] and r.get("published") is False]
+        if len(matches) != 1:
+            raise ValueError("Missing unique verified asset for " + platform)
+        item = matches[0]
+        if video and (item["status"] != "draft_video_ready_review" or not item.get("video_sha256")):
+            # This bundle has not been committed or delivered and can be rebuilt.
+            index.unlink(missing_ok=True)
+            raise ValueError(platform + ": " + str(item.get("video_validation_error") or item["status"]))
+        items[platform] = ({"video_sha256": item["video_sha256"]} if video
+                           else {"source_draft_id": item["id"]})
+    return items
+
+
+def _plan(kind, outdir, schedule_path, db, now):
+    with _lock(schedule_path, kind) as acquired:
+        if not acquired:
+            return {"status": "preparing"}
+        jobs = _jobs(schedule_path)
+        states = dict(db.execute("SELECT job_id,status FROM jobs"))
+        local = now.astimezone(IST).replace(minute=0, second=0, microsecond=0)
+        reserved = None
+        if kind == "feed":
+            when = local
+            platforms = ["instagram", "facebook"]
+            if os.getenv("CT_V14_ENABLE_X", "").lower() == "true":
+                platforms.append("x")
+            # Honour legacy jobs in this very hour, including an uncertain send.
+            occupied = [j for j in jobs if j["platform"] in platforms
+                        and datetime.fromisoformat(j["scheduled_at"]).astimezone(IST)
+                        .replace(minute=0, second=0, microsecond=0) == when
+                        and (j.get("program") == "feed" or states.get(j["id"]) != "blocked")]
+            platforms = [p for p in platforms if all(j["platform"] != p for j in occupied)]
+            if not platforms:
+                return {"status": "scheduled_this_hour"}
+            reserved = next(iter(occupied), None)
+        else:
+            platforms = [p for p, flag in ENABLE_FLAGS.items()
+                         if os.getenv(flag, "").strip().lower() == "true"]
+            if not platforms:
+                return {"status": "video_platforms_disabled"}
+            queued = {j.get("bundle") for j in jobs if j.get("program") == "video"}
+            when = next((local.replace(hour=h) for h in (0, 8, 16) if h <= local.hour
+                         and _slot_key(kind, local.replace(hour=h)) not in queued), None)
+            if when is None:
+                return {"status": "scheduled_due_video_slots"}
+        key = _slot_key(kind, when)
+        row = db.execute("SELECT story,attempted_at,message FROM preparation WHERE slot=?",
+                         (key,)).fetchone()
+        if row and now - datetime.fromisoformat(row[1]) < timedelta(minutes=5):
+            return {"status": "preparation_retry_wait", "slot": key, "reason": row[2]}
+        saved = json.loads(row[0]) if row and row[0] else None
+        db.execute("INSERT INTO preparation(slot,attempted_at) VALUES (?,?) "
+                   "ON CONFLICT(slot) DO UPDATE SET attempted_at=excluded.attempted_at",
+                   (key, now.isoformat()))
+        db.commit()
+        try:
+            if saved:
+                story, cycle = saved
+            else:
+                if kind == "video":
+                    story = next_ongoing_episode(_episode_history(jobs))
+                    cycle = 0
+                else:
+                    story, cycle = _feed_story(jobs, reserved)
+                db.execute("UPDATE preparation SET story=? WHERE slot=?",
+                           (json.dumps([story, cycle], ensure_ascii=False), key))
                 db.commit()
-                result_row = {"id": job["id"], "status": status}
-                if status == "needs_reconciliation":
-                    if isinstance(result, dict):
-                        result_row["error"] = result.get("error") or result.get("error_type")
-                    else:
-                        result_row["error"] = "Publisher returned an invalid result"
-                results.append(result_row)
-        finally:
-            db.close()
+            items = _prepare_bundle(Path(outdir) / key, story, kind, platforms, cycle)
+            rows = [{"id": f"v14-{platform}-{kind}-{when:%Y%m%d%H}",
+                     "platform": platform, "program": kind, "bundle": key,
+                     "scheduled_at": when.isoformat(), "published": False,
+                     "story_url": story["link"], "series_key": story.get("parent_url"),
+                     "series_title": story.get("parent_title"),
+                     "episode_number": story.get("episode_number"),
+                     "repost_round": cycle, **fields} for platform, fields in items.items()]
+            _append(schedule_path, rows)
+            db.execute("UPDATE preparation SET message=NULL WHERE slot=?", (key,))
+            db.commit()
+            return {"status": "scheduled", "slot": key, "jobs": len(rows),
+                    "series": story.get("parent_title"), "episode": story.get("episode_number")}
+        except Exception as exc:
+            message = str(exc)[:350]
+            db.execute("UPDATE preparation SET message=? WHERE slot=?", (message, key))
+            db.commit()
+            return {"status": "preparation_failed", "slot": key, "reason": message}
 
-    daily_queue = refresh_hourly_queue(outdir, schedule_path)
-    sync = sync_queue(outdir, schedule_path)
-    try:
-        from ct_v14_operations import refresh_intelligence
-        intelligence = refresh_intelligence()
-    except Exception as exc:
-        intelligence = {"status": "refresh_failed", "error_type": type(exc).__name__}
 
-    return {"checked_at": now.isoformat(), "daily_queue": daily_queue,
-            "auto_schedule": sync, "intelligence": intelligence, "results": results,
-            "live_enabled_only_by_explicit_env_gates": True}
+def _deliver(outdir, job):
+    folder = Path(outdir).resolve()
+    if "bundle" in job:
+        bundle = (folder / job["bundle"]).resolve()
+        if not bundle.is_relative_to(folder / "batches"):
+            raise ValueError("Scheduled bundle lies outside the batch directory")
+        folder = bundle
+    args = dict(platform=job["platform"], story_url=job["story_url"], live=True,
+                confirm=CONFIRMATION, delivery_cycle=int(job.get("repost_round", 0)))
+    if job["platform"] in VIDEO_PLATFORMS:
+        result = run_video(folder, expected_digest=job.get("video_sha256"),
+                           episode_once=job.get("program") == "video", **args)
+        if result.get("status") == "processing" and result.get("remote_id"):
+            return "processing", result
+        confirmed = result.get("published") is True and result.get("remote_id")
+    else:
+        result = run(folder, expected_draft_id=job.get("source_draft_id"), **args)
+        receipts = result.get("results") or []
+        confirmed = (len(receipts) == 1 and receipts[0].get("remote_id")
+                     and (receipts[0].get("status") == "published" or
+                          (receipts[0].get("status") == "already_attempted"
+                           and receipts[0].get("previous_status") == "published")))
+    return ("published" if confirmed else "needs_reconciliation"), result
+
+
+def _deliver_due(outdir, schedule_path, db, now):
+    results = []
+    with _lock(schedule_path, "delivery") as acquired:
+        if not acquired:
+            return results
+        previous = {r[0]: r[1:] for r in db.execute("SELECT job_id,status,updated_at FROM jobs")}
+        jobs = _jobs(schedule_path)
+        predecessors = {}
+        series_tail = {}
+        for entry in sorted((j for j in jobs if j.get("program") == "video"),
+                            key=lambda j: j["episode_number"]):
+            stream = (entry["series_key"], entry["platform"])
+            predecessors[entry["id"]] = series_tail.get(stream)
+            series_tail[stream] = entry["id"]
+        for job in jobs:
+            due = datetime.fromisoformat(job["scheduled_at"])
+            row = previous.get(job["id"])
+            if due > now:
+                continue
+            predecessor = predecessors.get(job["id"])
+            if predecessor and previous.get(predecessor, (None,))[0] != "published":
+                if not row:
+                    detail = {"previous_job": predecessor}
+                    db.execute("INSERT INTO jobs VALUES (?,?,?,?)",
+                               (job["id"], "waiting_previous_episode", now.isoformat(), json.dumps(detail)))
+                    db.commit()
+                    results.append({"id": job["id"], "status": "waiting_previous_episode", **detail})
+                continue
+            if row and row[0] != "waiting_previous_episode":
+                retry_minutes = {"preflight_wait": 15, "processing": 2}.get(row[0])
+                if retry_minutes is None or now - datetime.fromisoformat(row[1]) < timedelta(minutes=retry_minutes):
+                    continue
+            try:
+                status, detail = _deliver(outdir, job)
+            except (PermissionError, ValueError, FileNotFoundError) as exc:
+                message = str(exc)
+                status = "preflight_wait" if ("CT_V14_" in message or "environment variables" in message
+                                              or "DRY_RUN" in message) else "blocked"
+                detail = {"error_type": type(exc).__name__, "message": message}
+            except Exception as exc:
+                status, detail = "needs_reconciliation", {"error_type": type(exc).__name__}
+            db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)",
+                       (job["id"], status, now.isoformat(), json.dumps(detail, ensure_ascii=False)))
+            db.commit()
+            previous[job["id"]] = (status, now.isoformat())
+            results.append({"id": job["id"], "platform": job["platform"], "status": status,
+                            "detail": detail})
+    return results
+
+
+def process_due(outdir: str, schedule_path: Path = SCHEDULE, state_path: Path = STATE,
+                *, now=None) -> dict:
+    clock = (lambda: now) if now is not None else lambda: datetime.now(timezone.utc)
+    with closing(init_state(state_path)) as db:
+        results = _deliver_due(outdir, schedule_path, db, clock())
+        report = {"checked_at": clock().isoformat(), "results": results}
+        if os.getenv("CT_V14_AUTO_SCHEDULE_QUEUE", "").lower() == "true":
+            for kind in ("feed", "video"):
+                report[kind] = _plan(kind, outdir, schedule_path, db, clock())
+                if report[kind]["status"] == "scheduled":
+                    results.extend(_deliver_due(outdir, schedule_path, db, clock()))
+        else:
+            report["auto_schedule"] = {"enabled": False}
+        try:
+            from ct_v14_operations import refresh_intelligence
+            with _lock(schedule_path, "intelligence") as acquired:
+                if acquired:
+                    report["intelligence"] = refresh_intelligence()
+        except Exception as exc:
+            report["intelligence"] = {"status": "refresh_failed", "error_type": type(exc).__name__}
+        return report
+
+
+def show_status(schedule_path, state_path):
+    now = datetime.now(IST)
+    result = {"oracle_time_ist": now.isoformat(), "hostname": socket.gethostname(), "scheduled_jobs": len(_jobs(schedule_path)),
+              "now_ist_hour": now.strftime("%H:00"), "daily_video_slots_ist": ["00:00", "08:00", "16:00"]}
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    result["next_hourly_feed_ist"] = (hour + timedelta(hours=1)).isoformat()
+    result["next_video_slot_ist"] = (hour + timedelta(hours=8 - hour.hour % 8)).isoformat()
+    if state_path.is_file():
+        with closing(sqlite3.connect(state_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            result["recorded"] = dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+            timed = db.execute("SELECT job_id,status,updated_at,detail FROM jobs ORDER BY updated_at DESC,job_id LIMIT 6")
+            result["latest"] = [dict(id=i, status=s, updated_at=t, detail=d) for i,s,t,d in timed]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='preparation'").fetchone():
+                result["preparation"] = list(db.execute(
+                    "SELECT slot,attempted_at,message FROM preparation ORDER BY attempted_at DESC LIMIT 4"))
+    return result
+
+
+def delivery_receipts(schedule, state):
+    """Compact deployment report. Expose only statuses, public post IDs and times."""
+    today = datetime.now(IST).date()
+    by_id = {j["id"]: j for j in _jobs(schedule) if j.get("program")}
+    rows = {}
+    if state.is_file():
+        with closing(sqlite3.connect(state.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for job_id, status, stamp, raw in db.execute(
+                    "SELECT job_id,status,updated_at,detail FROM jobs ORDER BY updated_at"):
+                job = by_id.get(job_id)
+                if job is None or datetime.fromisoformat(stamp).astimezone(IST).date() != today:
+                    continue
+                detail = json.loads(raw)
+                remote_id = detail.get("remote_id")
+                if detail.get("results"):
+                    remote_id = detail["results"][0].get("remote_id")
+                rows[job["platform"]] = {"status": status, "remote_id": remote_id, "at": stamp}
+    return {"date_ist": today.isoformat(), "latest_by_platform": rows}
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Process automatically scheduled V14 social image and video jobs")
@@ -457,7 +388,15 @@ def main() -> int:
     parser.add_argument("--state", type=Path, default=STATE)
     parser.add_argument("--poll-seconds", type=int, default=60,
                         help="Use 0 for a single check; otherwise keep polling")
+    parser.add_argument("--status", action="store_true", help="Read recent results without sending posts")
+    parser.add_argument("--receipts", action="store_true", help="Print today's latest per-platform receipt")
     args = parser.parse_args()
+    if args.receipts:
+        print(json.dumps(delivery_receipts(args.schedule, args.state)))
+        return 0
+    if args.status:
+        print(json.dumps(show_status(args.schedule, args.state), ensure_ascii=False, indent=2))
+        return 0
     if args.poll_seconds < 0:
         parser.error("--poll-seconds must be >= 0")
     while True:

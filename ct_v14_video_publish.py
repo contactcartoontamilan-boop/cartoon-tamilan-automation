@@ -242,7 +242,7 @@ def _publish_facebook_reel(item: dict) -> dict:
     path = f"{graph}/{page_id}/video_reels"
     size = Path(item["video_file"]).stat().st_size
     started = _meta_response(requests.post(
-        path, data={"upload_phase": "START", "access_token": token},
+        path, data={"upload_phase": "start", "access_token": token},
         timeout=(10, 60),
     ))
     video_id = str(started.get("video_id") or "")
@@ -276,16 +276,32 @@ def _publish_facebook_reel(item: dict) -> dict:
     finished = _meta_response(requests.post(
         path,
         data={
-            "upload_phase": "FINISH", "video_id": video_id,
+            "upload_phase": "finish", "video_id": video_id,
             "video_state": "PUBLISHED", "title": item["story_title"][:100],
             "description": item["caption"], "is_ai_generated": "true",
             "access_token": token,
         },
         timeout=(10, 120),
     ))
-    if finished.get("success") is False:
+    if finished.get("success") is not True:
         raise RuntimeError("Facebook did not confirm the published Reel")
-    return {"id": str(finished.get("post_id") or video_id)}
+    # Meta accepted the upload. Encoding and publication continue asynchronously.
+    return {"id": video_id, "processing": True}
+
+
+def _facebook_reel_status(video_id):
+    if not str(video_id).isdigit():
+        raise ValueError("Missing Facebook video ID")
+    version = os.getenv("META_GRAPH_VERSION", "v26.0").strip()
+    data = _meta_response(requests.get(
+        f"https://graph.facebook.com/{version}/{video_id}", params={"fields": "status"},
+        headers={"Authorization": "Bearer " + os.environ["META_PAGE_ACCESS_TOKEN"]},
+        timeout=(10, 30)))
+    state = data.get("status") or {}
+    phases = [state.get(k) or {} for k in ("uploading_phase", "processing_phase", "publishing_phase")]
+    if state.get("video_status") == "error" or any(p.get("status") in {"failed", "error"} for p in phases):
+        return "uncertain"
+    return "published" if phases[-1].get("status") == "complete" else "processing"
 
 
 def _youtube_access_token() -> str:
@@ -395,8 +411,11 @@ def _publish(item: dict) -> dict:
 def run(outdir: str | Path = "output/v14/image_posts", *,
         platform: str, story_url: str, live: bool = False,
         confirm: str | None = None, journal: str | Path = JOURNAL,
-        sender=None, delivery_cycle: int = 0) -> dict:
+        sender=None, delivery_cycle: int = 0, expected_digest=None,
+        episode_once: bool = False) -> dict:
     item = _load_video(outdir, platform, story_url)
+    if expected_digest and item["video_sha256"] != expected_digest:
+        raise ValueError("Scheduled video differs from the verified draft")
     if delivery_cycle > 0:
         item["caption"] = item["caption"].rstrip() + "\n\n" + "இந்தக் கதையை மீண்டும் பாருங்கள்!"
         item["id"] = hashlib.sha256(
@@ -410,11 +429,31 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
     try:
         connection.execute("BEGIN IMMEDIATE")
         prior = connection.execute(
-            "SELECT status,remote_id,error FROM deliveries WHERE platform=? AND draft_id=?",
+            "SELECT status,remote_id,error,draft_id FROM deliveries WHERE platform=? AND draft_id=?",
             (platform, item["id"]),
         ).fetchone()
+        if episode_once and prior is None:
+            from ct_episode_discovery import canonical_story
+            target = canonical_story(story_url)
+            attempts = connection.execute(
+                "SELECT story_url,status,remote_id,error,draft_id FROM deliveries WHERE platform=? "
+                "ORDER BY CASE status WHEN 'published' THEN 0 ELSE 1 END", (platform,))
+            prior = next((row[1:] for row in attempts if canonical_story(row[0]) == target), None)
         if prior:
             connection.commit()
+            if platform == "facebook_reel" and prior[0] == "processing":
+                try:
+                    state = _facebook_reel_status(prior[1])
+                except (requests.RequestException, RuntimeError, ValueError) as exc:
+                    return {"status": "processing", "published": False, "platform": platform,
+                            "remote_id": prior[1], "error_type": type(exc).__name__}
+                if state != "processing":
+                    connection.execute(
+                        "UPDATE deliveries SET status=? WHERE platform=? AND draft_id=? AND status='processing'",
+                        (state, platform, prior[3]))
+                    connection.commit()
+                return {"status": {"published": "completed", "uncertain": "needs_reconciliation"}.get(state, state),
+                        "published": state == "published", "platform": platform, "remote_id": prior[1]}
             return {"status": "already_attempted", "published": prior[0] == "published",
                     "platform": platform, "remote_id": prior[1], "error": prior[2],
                     "retry_safe": False}
@@ -432,14 +471,15 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             remote_id = str(result.get("id") or "")
             if not remote_id:
                 raise RuntimeError("Platform returned no confirmed publication ID")
+            state = "processing" if result.get("processing") is True else "published"
             connection.execute(
-                """UPDATE deliveries SET status='published',remote_id=?,error=NULL
+                """UPDATE deliveries SET status=?,remote_id=?,error=NULL
                    WHERE platform=? AND draft_id=?""",
-                (remote_id, platform, item["id"]),
+                (state, remote_id, platform, item["id"]),
             )
             connection.commit()
-            return {"status": "completed", "published": True,
-                    "platform": platform, "remote_id": remote_id}
+            return {"status": "processing" if state == "processing" else "completed",
+                    "published": state == "published", "platform": platform, "remote_id": remote_id}
         except Exception as exc:
             message = str(exc)
             for name in ("META_PAGE_ACCESS_TOKEN", "YOUTUBE_CLIENT_SECRET",

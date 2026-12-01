@@ -49,7 +49,7 @@ def _write_json(path: Path, data: dict) -> None:
 def prepare_image_posts(limit: int = 1, outdir: str | Path = "output/v14/image_posts",
                         *, runner=None, art_mode: str = "auto",
                         art_style: str = "realistic_cinematic",
-                        exclude_story_urls=None, repost_round: int = 0) -> dict:
+                        exclude_story_urls=None, repost_round: int = 0, story=None) -> dict:
     """Prepare unpublished drafts; auto mode prefers realistic AI art safely."""
     if not 1 <= limit <= 6:
         raise ValueError("Choose between 1 and 6 stories")
@@ -82,7 +82,9 @@ def prepare_image_posts(limit: int = 1, outdir: str | Path = "output/v14/image_p
             run_args["art_style"] = art_style
             run_args["exclude_story_urls"] = exclude_story_urls
             run_args["repost_round"] = repost_round
-            if os.getenv("CT_V14_POST_EPISODES", "true").lower() == "true":
+            if story is not None:
+                run_args["discover_func"] = lambda **kwargs: [story]
+            elif os.getenv("CT_V14_POST_EPISODES", "true").lower() == "true":
                 from ct_episode_discovery import discover_episode_posts
                 run_args["discover_func"] = discover_episode_posts
         return (runner or run)(**run_args)

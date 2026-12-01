@@ -1,26 +1,21 @@
 # V14 hourly CartoonTamilan publishing
 
-The Oracle worker discovers existing CartoonTamilan stories from the homepage
-and the /novel/ archive. It prepares one eligible existing story for each hourly
-slot and publishes the same story to enabled channels. It never writes a new
-website story. After every discovered story has been shared once, it starts a
-new repost round, rotates through the archive again and changes the caption CTA
-for that round so the post identity is new. The same URL can therefore be
-shared again when the archive is exhausted.
+Every IST hour the Oracle worker prepares one chapter as an Instagram feed post
+and a Facebook Page post. Each scheduled slot retains its verified queue, images
+and file hashes under `output/v14/image_posts/batches/`. Older schedule entries
+and delivery journals continue to be read.
 
-## Current automatic channels
+At 00:00, 08:00 and 16:00 IST the worker can prepare one episode from an ongoing
+series for Instagram Reels, Facebook Reels, YouTube Shorts and a full landscape
+YouTube reading. Missed video slots can be filled during the same IST day.
+Selection starts at episode 1, rotates across available series and requires
+the next consecutive chapter. Each platform receives a series in episode order.
+An uncertain delivery pauses later episodes of that series on that platform.
+A Facebook upload awaiting processing is checked by its existing video ID.
 
-- Facebook and Instagram image posts use the existing V14 image queue.
-- X image posts are added when X drafts exist and CT_V14_ENABLE_X=true.
-- AI image, video and Tamil voice generation can run during the hourly refresh
-  when both media gates are enabled.
-- Ready AI video drafts can be scheduled as Instagram Reels, Instagram Stories,
-  Facebook Reels and YouTube Shorts. The video publisher uses a durable
-  delivery journal and does not retry uncertain uploads automatically.
-
-Generated media is produced only when configured provider access is available.
-The short promo generator creates title-inspired teaser material; it does not
-claim to narrate the full story. A short clip is not a long-form YouTube video.
+The local video renderer uses FFmpeg, the existing Tamil voice configuration
+and the chapter text from the website. Existing opt-in Instagram Stories and
+X feed posts use their corresponding enabled channels.
 
 ## Oracle configuration
 
@@ -42,22 +37,11 @@ Base image publishing:
 Optional X image posts require CT_V14_ENABLE_X=true and X_API_KEY, X_API_SECRET,
 X_ACCESS_TOKEN and X_ACCESS_TOKEN_SECRET.
 
-Optional media generation requires both ENABLE_AI_MEDIA_API=true and
-CT_V14_HOURLY_MEDIA_ENABLED=true, plus the provider keys and model names
-documented in README_MULTI_MODEL_AI.md. The provider can incur usage charges.
-
-Opt-in video publishing requires the matching channel switches:
-
-- Instagram Reels: CT_V14_ENABLE_INSTAGRAM_REELS=true
-- Instagram Stories: CT_V14_ENABLE_INSTAGRAM_STORIES=true
-- Facebook Reels: CT_V14_ENABLE_FACEBOOK_REELS=true
-- YouTube Shorts: CT_V14_ENABLE_YOUTUBE_SHORTS=true
-
-Meta video publishing also needs META_GRAPH_VERSION (defaults to v26.0) and
-the same Page/Instagram access used for image publishing. YouTube Shorts uses
-YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN with the
-YouTube upload scope. YouTube videos are uploaded with public visibility when
-that channel switch is enabled.
+The Oracle deployment runs `ct_v14_oracle_setup.py` to configure the local-media
+and requested channel flags in the existing private `.env`, and to install the
+minute cron entry for this checkout. Subsequent deployments respect operator
+edits. YouTube requires YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET and
+YOUTUBE_REFRESH_TOKEN with the upload scope.
 
 ## Anime news and analytics
 
@@ -87,3 +71,6 @@ The worker schedules at most one fresh story per hourly slot. It records image
 and video delivery attempts in SQLite. Meta or YouTube results that cannot be
 confirmed are marked for reconciliation and are never blindly retried. A GitHub
 Actions deployment does not itself create or publish a post.
+
+From the Oracle checkout, run `.venv/bin/python ct_v14_scheduler.py --status` to
+see module receipt counts, recent results, the next IST slots and preparation errors.

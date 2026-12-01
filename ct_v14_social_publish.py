@@ -303,8 +303,10 @@ def _finish(connection, item, status, remote_id=None):
 
 def run(outdir="output/v14/image_posts", *, platform="all", story_url=None,
         live=False, confirm=None, journal=JOURNAL, sender=None,
-        delivery_cycle: int = 0):
+        delivery_cycle: int = 0, expected_draft_id=None):
     items = load_drafts(outdir, platform, story_url)
+    if expected_draft_id and (len(items) != 1 or items[0]["id"] != expected_draft_id):
+        raise ValueError("Scheduled image differs from the verified draft")
     if delivery_cycle > 0:
         cycle_ctas = (
             "இந்தக் கதையை இன்னும் படிக்கவில்லையா? இன்று வாசியுங்கள்!",

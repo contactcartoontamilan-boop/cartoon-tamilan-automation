@@ -1,7 +1,7 @@
 """Optional media stage for the hourly original-story queue.
 
 It creates title-inspired draft media only; generated assets require review.
-The existing scheduler's live publisher only publishes image posts, not Reels.
+The verified queue carries these assets to the per-platform publishers.
 """
 from __future__ import annotations
 
@@ -106,7 +106,35 @@ def _scene_picture(index, passage, cover, scene_dir, destination, used,
 
 
 
-def _voice_timeline(cues, seconds, work, scene_dir):
+def _speak_mixed_tamil(neural, spoken, path):
+    """Keep Tamil on the configured model and read embedded English terms locally."""
+    spoken = spoken.replace("CartoonTamilan Official YouTube Channel", "கார்ட்டூன் தமிழன் யூடியூப் சேனல்")
+    spoken = spoken.replace("CartoonTamilan.in", "கார்ட்டூன் தமிழன் டாட் இன்")
+    latin = r"[A-Za-z]+(?:[ .'-]+[A-Za-z]+)*"
+    if not re.search(latin, spoken):
+        neural.save_wav(neural.synthesize(spoken, voice="female", seed=0), str(path))
+        return
+    with wave.open(str(path), "wb") as result:
+        result.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        for index, part in enumerate(re.split("(" + latin + ")", spoken)):
+            if not any(ch.isalnum() for ch in part):
+                continue
+            clip = path.with_name(f"{path.stem}_part{index}.wav")
+            if re.fullmatch(latin, part):
+                raw = clip.with_suffix(".raw.wav")
+                subprocess.run(["espeak-ng", "-v", "en-us+f3", "-s", "150", "-w", str(raw), "--stdin"],
+                               input=part, text=True, check=True, timeout=45)
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(raw), "-ar", "24000",
+                                "-ac", "1", "-c:a", "pcm_s16le", str(clip)], check=True, timeout=45)
+            else:
+                neural.save_wav(neural.synthesize(part, voice="female", seed=0), str(clip))
+            with wave.open(str(clip), "rb") as audio:
+                if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, 24000):
+                    raise ValueError("Mixed narration requires mono 24 kHz PCM")
+                result.writeframesraw(audio.readframes(audio.getnframes()))
+
+
+def _voice_timeline(cues, seconds, work, scene_dir, *, short=False):
     """Pad each spoken line to its scene boundary on the 24 fps timeline."""
     from v12_voice import synthesize
 
@@ -134,68 +162,70 @@ def _voice_timeline(cues, seconds, work, scene_dir):
         from indic_tiny_tts import TinyTTSOnnx
         neural = TinyTTSOnnx.from_pretrained(str(model_dir))
         rate_target = "24000"
-    boundaries = [0]
+    def make_clip(index):
+        spoken = cues[index].replace(" · ", ". ")
+        # An episode editor can supply a recorded reading for this exact cue.
+        path = scene_dir / f"voice_{index+1:02d}.wav"
+        transcript = path.with_suffix(".txt")
+        if path.is_file() and transcript.is_file() and transcript.read_text(encoding="utf-8").strip() == spoken:
+            converted = work / f"line_{index}.wav"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
+                            "-ar", rate_target, "-ac", "1", "-c:a", "pcm_s16le", str(converted)],
+                           check=True, timeout=120)
+            path = converted
+        elif provider == "recorded":
+            raise ValueError(f"Missing matching Tamil recording for scene {index + 1}")
+        elif neural is not None:
+            path = work / f"line_{index}.wav"
+            _speak_mixed_tamil(neural, spoken, path)
+        elif provider == "azure":
+            from ctos.v14_voice import azure_tamil_female
+            path = azure_tamil_female(spoken, work / f"line_{index}.wav",
+                                      rights_confirmed=True)
+        else:
+            path = synthesize(spoken, work / f"line_{index}.wav", lang="ta",
+                              rights_confirmed=True)
+        if provider == "indic_tiny":
+            speed = float(os.getenv("CT_TAMIL_VOICE_SPEED", "1.3"))
+            if not 1.3 <= speed <= 1.5:
+                raise ValueError("CT_TAMIL_VOICE_SPEED must be between 1.3 and 1.5")
+            faster = work / f"tempo_{index}.wav"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
+                            "-af", f"atempo={speed}", str(faster)], check=True, timeout=120)
+            path = faster
+        with wave.open(str(path), "rb") as clip:
+            if clip.getnchannels() != 1 or clip.getsampwidth() != 2:
+                raise ValueError("Expected mono 16-bit narration")
+            rate, count = clip.getframerate(), clip.getnframes()
+            return rate, max(60, math.ceil(24 * count / rate) + 10), clip.readframes(count)
+
+    selected, boundaries = [], [0]
+    outro = make_clip(len(cues) - 1) if short else None
     with wave.open(str(work / "narration.wav"), "wb") as track:
-        for index, caption in enumerate(cues):
-            spoken = caption.split("\nCartoonTamilan.in")[0].replace(" · ", ". ")
-            if provider == "indic_tiny":
-                unsupported = sorted({
-                    char for char in spoken
-                    if char.isalpha() and not 0x0B80 <= ord(char) <= 0x0BFF
-                })
-                if unsupported:
-                    sample = "".join(unsupported[:12])
-                    raise ValueError(
-                        f"Indic Tiny Tamil voice cannot safely read non-Tamil letters "
-                        f"in scene {index + 1}: {sample!r}; clean the source text or "
-                        "select a voice that supports those letters"
-                    )
-            # An episode editor can supply a recorded reading for this exact cue.
-            path = scene_dir / f"voice_{index+1:02d}.wav"
-            transcript = path.with_suffix(".txt")
-            if path.is_file() and transcript.is_file() and transcript.read_text(encoding="utf-8").strip() == spoken:
-                converted = work / f"line_{index}.wav"
-                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
-                                "-ar", rate_target, "-ac", "1", "-c:a", "pcm_s16le", str(converted)],
-                               check=True, timeout=120)
-                path = converted
-            elif provider == "recorded":
-                raise ValueError(f"Missing matching Tamil recording for scene {index + 1}")
-            elif neural is not None:
-                path = work / f"line_{index}.wav"
-                samples = neural.synthesize(spoken, voice="female", seed=0)
-                neural.save_wav(samples, str(path))
-            elif provider == "azure":
-                from ctos.v14_voice import azure_tamil_female
-                path = azure_tamil_female(spoken, work / f"line_{index}.wav",
-                                          rights_confirmed=True)
-            else:
-                path = synthesize(spoken, work / f"line_{index}.wav", lang="ta",
-                                  rights_confirmed=True)
-            if provider == "indic_tiny":
-                speed = float(os.getenv("CT_TAMIL_VOICE_SPEED", "1.3"))
-                if not 1.3 <= speed <= 1.5:
-                    raise ValueError("CT_TAMIL_VOICE_SPEED must be between 1.3 and 1.5")
-                faster = work / f"tempo_{index}.wav"
-                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
-                                "-af", f"atempo={speed}", str(faster)], check=True, timeout=120)
-                path = faster
-            with wave.open(str(path), "rb") as clip:
-                rate = clip.getframerate()
-                if clip.getnchannels() != 1 or clip.getsampwidth() != 2:
-                    raise ValueError("Expected mono 16-bit narration")
-                if index == 0:
-                    track.setparams(clip.getparams())
-                elif rate != track.getframerate():
-                    raise ValueError("Narration sample rate changed")
-                count = clip.getnframes()
-                samples = clip.readframes(count)
-            slot = max(60, math.ceil(24 * count / rate) + 10)
-            end = boundaries[-1] + slot
+        def append_clip(caption, clip):
+            rate, frames, samples = clip
+            if not selected:
+                track.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            elif rate != track.getframerate():
+                raise ValueError("Narration sample rate changed")
+            end = boundaries[-1] + frames
             length = end * rate // 24 - boundaries[-1] * rate // 24
-            track.writeframesraw(samples + bytes(2 * (length - count)))
+            track.writeframesraw(samples + bytes(2 * length - len(samples)))
             boundaries.append(end)
-    return boundaries
+            selected.append(caption)
+
+        for index, caption in enumerate(cues[:-1] if short else cues):
+            if short and selected and boundaries[-1] + outro[1] >= seconds * 24:
+                break
+            clip = make_clip(index)
+            if short and boundaries[-1] + clip[1] + outro[1] > 180 * 24:
+                if not selected:
+                    raise ValueError("Opening narration exceeds Reel duration limit")
+                break
+            append_clip(caption, clip)
+        if short:
+            append_clip(cues[-1], outro)
+    return selected, boundaries
 
 
 def _split_cues(text: str, limit: int = 150) -> list[str]:
@@ -375,15 +405,8 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
     if is_full_episode:
         cues = [opening, *body_cues]
     else:
-        # Limit Reels to an opening excerpt; the full chapter gets its own YouTube cut.
-        max_chars = max(900, min(2500, seconds * 18))
-        excerpt = source_text[:max_chars]
-        last_stop = max(excerpt.rfind(mark) for mark in (". ", "! ", "? ", "… ", "। "))
-        if last_stop >= max_chars // 2:
-            excerpt = excerpt[:last_stop + 1]
         cues = [
-            opening,
-            *_split_cues(excerpt, 150),
+            opening, *body_cues,
             "முழுக் கதையைப் படிக்க: CartoonTamilan.in\n"
             "முழு வீடியோ: CartoonTamilan Official YouTube Channel",
         ]
@@ -400,15 +423,19 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
         work = Path(temp)
 
         voiced = os.getenv("CT_V14_LOCAL_VOICE_ENABLED", "true").lower() == "true"
-        boundaries = (_voice_timeline(cues, seconds, work, scene_dir) if voiced else
-                      [frames * i // len(cues) for i in range(len(cues) + 1)])
+        if voiced:
+            cues, boundaries = _voice_timeline(cues, seconds, work, scene_dir, short=not is_full_episode)
+        else:
+            if not is_full_episode:
+                cues = [cues[0], *cues[1:-1][:max(1, seconds // 6)], cues[-1]]
+            boundaries = [frames * i // len(cues) for i in range(len(cues) + 1)]
         actual_seconds = boundaries[-1] / 24
         if voiced and not is_full_episode and not 60 <= actual_seconds <= 180:
             raise ValueError(
                 f"Reel voice duration {actual_seconds:.1f}s is outside the requested 60–180s range"
             )
         def stamp(ms):
-            return f"00:{ms // 60000:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+            return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
         blocks = []
         for index, line in enumerate(cues):
             # SRT is interpreted by libass. Keep chapter content as plain text.
@@ -531,7 +558,7 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                         "-map", "[out]", *audio,
                         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                         "-movflags", "+faststart", output_name], cwd=work,
-                       check=True, timeout=300)
+                       check=True, timeout=max(300, math.ceil(actual_seconds * 6)))
         if voiced:
             (work / "narration.wav").replace(folder / "narration.wav")
         subtitles.replace(folder / "subtitles.srt")
@@ -1042,7 +1069,7 @@ def prepare_hourly_media(outdir: str | Path) -> dict:
                 completed.extend(current.get("generated_media", []))
                 generated.extend(result.get("generated", []))
             else:
-                errors.append({"story_url": story.get("link"), "status": result.get("status")})
+                errors.extend(result.get("errors") or [{"story_url": story.get("link"), "status": result.get("status")}])
         except Exception as exc:
             errors.append({"story_url": story.get("link"), "error_type": type(exc).__name__,
                            "reason": str(exc)[:300]})

@@ -165,6 +165,23 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(second["results"][1]["previous_status"], "uncertain")
         self.assertEqual(second["status"], "needs_reconciliation")
 
+    def test_preparation_retry_does_not_repeat_a_publish_request(self):
+        from ct_v14_social_publish import InstagramPreparationError
+        with patch("ct_v14_social_publish._require_live_access"), patch(
+                "ct_v14_social_publish._publish", side_effect=[
+                    InstagramPreparationError("not ready"), {"id": "123"}]) as send:
+            args = dict(platform="instagram", live=True, journal=self.journal)
+            self.assertEqual(run(self.root, **args)["status"], "preparation_failed")
+            self.assertEqual(run(self.root, **args)["results"][0]["remote_id"], "123")
+            self.assertEqual(run(self.root, **args)["results"][0]["previous_status"], "published")
+            self.assertEqual(send.call_count, 2)
+
+    def test_instagram_keeps_five_tags_and_preserves_the_episode_link(self):
+        from social.instagram import feed_caption
+        caption = "Read https://cartoontamilan.in/chapter/one/#intro\n#தமிழ் #TamilStories #Three #Four #Five"
+        self.assertEqual(feed_caption(caption, ("#TamilNovels",)), caption)
+        self.assertEqual(feed_caption(caption + " #Extra"), caption)
+
     def test_live_preflight_all_before_first_send(self):
         calls = []
         def block_x(item, confirm):

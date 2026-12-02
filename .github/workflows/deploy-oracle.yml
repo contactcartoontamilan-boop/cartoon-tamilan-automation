@@ -47,6 +47,7 @@ jobs:
             mkdir -p logs
             set -a && . ./.env && set +a
             .venv/bin/python ct_v14_scheduler.py --poll-seconds 0 >> logs/v14_scheduler.log 2>&1
+            .venv/bin/python ct_v14_meta_reconcile.py --probe-image
             .venv/bin/python ct_v14_scheduler.py --receipts
           '
           rm -f ~/.ssh/oracle_key

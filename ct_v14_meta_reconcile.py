@@ -1,0 +1,176 @@
+"""Match uncertain V14 deliveries against published media on the configured Meta accounts."""
+import argparse
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+
+from ct_v14_scheduler import SCHEDULE, STATE, _jobs, _lock
+import ct_v14_social_publish as image
+import ct_v14_video_publish as video
+from social.meta_common import graph_get, provider_diagnostic
+
+
+def _published_media(platform, since):
+    if platform == "instagram":
+        edge = os.environ["INSTAGRAM_USER_ID"] + "/media"
+        fields = "id,caption,timestamp,media_type"
+    else:
+        edge = os.environ["META_PAGE_ID"] + "/video_reels"
+        fields = "id,description,created_time"
+    params = {"fields": fields, "since": int(since.timestamp()), "limit": 100}
+    rows = {}
+    for _ in range(10):
+        page = graph_get(edge, os.environ["META_PAGE_ACCESS_TOKEN"], params)
+        for entry in page["data"]:
+            if platform == "instagram" and entry.get("media_type") != "IMAGE":
+                continue
+            if str(entry.get("id", "")).isdigit():
+                rows[str(entry["id"])] = entry
+        paging = page.get("paging") or {}
+        after = (paging.get("cursors") or {}).get("after")
+        if not paging.get("next"):
+            return rows
+        if not after or after == params.get("after"):
+            break
+        params["after"] = after
+    raise RuntimeError("Incomplete Meta media listing")
+
+
+def _matches(media, captions, when):
+    ids = []
+    for media_id, row in media.items():
+        if (row.get("caption") or row.get("description")) not in captions:
+            continue
+        stamp = row.get("timestamp") or row.get("created_time")
+        if not stamp:
+            continue
+        stamp = datetime.fromisoformat(stamp)
+        if when - timedelta(minutes=2) <= stamp <= when + timedelta(hours=2):
+            ids.append(media_id)
+    return ids
+
+
+def _verified_delivery(job, root):
+    folder = (root / job["bundle"]).resolve()
+    if not folder.is_relative_to((root / "batches").resolve()):
+        raise ValueError("Invalid media batch")
+    platform, story = job["platform"], job["story_url"]
+    if platform == "facebook_reel":
+        item = video._load_video(folder, platform, story)
+        if item["video_sha256"] != job["video_sha256"]:
+            raise ValueError("Scheduled Reel changed")
+        return item, {item["caption"]}, video.JOURNAL
+    item, = image.load_drafts(folder, platform, story)
+    if item["id"] != job["source_draft_id"]:
+        raise ValueError("Scheduled photo changed")
+    image._apply_cycle(item, int(job.get("repost_round", 0)))
+    # Before the five-tag change, every image received the same extra brand tags.
+    old = dict(item, platform="facebook")
+    image._automated_content_check(old)
+    image._automated_content_check(item)
+    return item, {item["caption"], old["caption"]}, image.JOURNAL
+
+
+def _record(state, job, item, ledger, remote_id):
+    # One local transaction repairs both journals, without opening another send.
+    state.execute("ATTACH DATABASE ? AS ledger", (str(ledger),))
+    try:
+        with state:
+            state.execute("BEGIN IMMEDIATE")
+            job_id, platform = job["id"], job["platform"]
+            prior = state.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if prior != ("needs_reconciliation",):
+                return False
+            row = state.execute(
+                "UPDATE ledger.deliveries SET status='published', remote_id=? "
+                "WHERE platform=? AND draft_id=? AND story_url=? AND status IN ('uncertain','inflight','published') "
+                "AND (remote_id IS NULL OR remote_id=?) AND NOT EXISTS "
+                "(SELECT 1 FROM ledger.deliveries WHERE platform=? AND remote_id=? AND draft_id<>?)",
+                (remote_id, platform, item["id"], job["story_url"], remote_id, platform, remote_id, item["id"]))
+            if row.rowcount != 1:
+                return False
+            detail = {"platform": platform, "status": "published", "published": True,
+                      "remote_id": remote_id, "confirmed_by": "account_media"}
+            state.execute("UPDATE jobs SET status='published', detail=? WHERE job_id=?",
+                          (json.dumps(detail), job_id))
+            return True
+    finally:
+        state.execute("DETACH DATABASE ledger")
+
+
+def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
+    since = datetime.now(timezone.utc) - timedelta(days=2)
+    jobs = {j["id"]: j for j in _jobs(schedule) if j.get("bundle")
+            and j["platform"] in {"instagram", "facebook_reel"}}
+    summary = {}
+    if not state.is_file():
+        return summary
+    with _lock(schedule, "delivery", wait=True), closing(sqlite3.connect(state, timeout=30)) as db:
+        pending = [jobs[key] for key, stamp in db.execute(
+            "SELECT job_id,updated_at FROM jobs WHERE status='needs_reconciliation' ORDER BY updated_at DESC")
+            if key in jobs and datetime.fromisoformat(stamp) >= since]
+        for platform in ("instagram", "facebook_reel"):
+            selected = [j for j in pending if j["platform"] == platform]
+            if not selected:
+                continue
+            counts = Counter()
+            report = summary[platform] = {"outcomes": counts}
+            try:
+                media = _published_media(platform, since - timedelta(hours=2))
+            except Exception as exc:
+                report["account_lookup_error"] = provider_diagnostic(exc)
+                continue
+            for job in selected:
+                try:
+                    item, captions, ledger = _verified_delivery(job, Path(root))
+                    with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True)) as journal:
+                        row = journal.execute("SELECT attempted_at,status FROM deliveries WHERE platform=? AND draft_id=?",
+                                              (platform, item["id"])).fetchone()
+                    if not row:
+                        counts["journal_entry_missing"] += 1
+                        continue
+                    matches = _matches(media, captions, datetime.fromisoformat(row[0]))
+                    if len(matches) == 1 and _record(db, job, item, ledger, matches[0]):
+                        counts["confirmed"] += 1
+                    elif matches:
+                        counts["ambiguous"] += 1
+                    else:
+                        counts["no_published_match"] += 1
+                        if platform == "facebook_reel":
+                            report.setdefault("master_seconds", round(video._duration(item["video_file"]), 2))
+                        if (platform == "instagram" and probe_image and "container_check" not in report
+                                and datetime.fromisoformat(row[0]) >= datetime.now(timezone.utc)-timedelta(hours=1)):
+                            report["container_check"] = _probe(item)
+                except Exception as exc:
+                    counts["inspection_error"] += 1
+                    report["inspection_error"] = {"type": type(exc).__name__, **provider_diagnostic(exc)}
+    return summary
+
+
+def _probe(item):
+    """Ask Instagram to fetch one verified photo into an unpublished container."""
+    from campaign_v9 import publish_media_url
+    from social.instagram import create_image_container, wait_until_container_ready
+    stage = "hosting"
+    try:
+        url = publish_media_url(item["local_image"])
+        stage = "create_container"
+        container = create_image_container(url, item["caption"])
+        stage = "process_container"
+        wait_until_container_ready(container["id"], timeout_seconds=60, poll_seconds=5)
+        return {"stage": "ready"}
+    except Exception as exc:
+        return {"stage": stage, "type": type(exc).__name__, **provider_diagnostic(exc)}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--probe-image", action="store_true",
+                        help="Also check one unpublished Instagram image container")
+    parser.add_argument("--outdir", type=Path, default=Path("output/v14/image_posts"))
+    args = parser.parse_args()
+    print(json.dumps({"account_verification": reconcile(args.outdir, probe_image=args.probe_image)}))

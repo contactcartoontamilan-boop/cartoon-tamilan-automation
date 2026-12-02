@@ -263,6 +263,8 @@ def _deliver(outdir, job):
     else:
         result = run(folder, expected_draft_id=job.get("source_draft_id"), **args)
         receipts = result.get("results") or []
+        if result.get("status") == "preparation_failed":
+            return "preparation_failed", result
         confirmed = (len(receipts) == 1 and receipts[0].get("remote_id")
                      and (receipts[0].get("status") == "published" or
                           (receipts[0].get("status") == "already_attempted"
@@ -299,7 +301,11 @@ def _deliver_due(outdir, schedule_path, db, now):
                     results.append({"id": job["id"], "status": "waiting_previous_episode", **detail})
                 continue
             if row and row[0] != "waiting_previous_episode":
-                retry_minutes = {"preflight_wait": 15, "processing": 2}.get(row[0])
+                # An image may be prepared again within its own hour only if
+                # no request to publish it has been sent.
+                if row[0] == "preparation_failed" and now - due >= timedelta(hours=1):
+                    continue
+                retry_minutes = {"preflight_wait": 15, "processing": 2, "preparation_failed": 15}.get(row[0])
                 if retry_minutes is None or now - datetime.fromisoformat(row[1]) < timedelta(minutes=retry_minutes):
                     continue
             try:
@@ -383,7 +389,7 @@ def delivery_receipts(schedule, state):
                 platform_counts[status] = platform_counts.get(status, 0) + 1
                 detail = json.loads(raw)
                 receipt = (detail.get("results") or [detail])[0]
-                if status in {"needs_reconciliation", "blocked", "preflight_wait", "processing"}:
+                if status in {"needs_reconciliation", "blocked", "preflight_wait", "processing", "preparation_failed"}:
                     issues[platform] = {
                         "at": stamp, "status": status,
                         "error_type": receipt.get("error_type"),

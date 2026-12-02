@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import requests
 
 from ct_v14_social_queue import _read_json, _safe_file, _verify_image
+from social.instagram import feed_caption
 from ctos.platforms import PLATFORM_IMAGE
 from v12_story_reader import owned_story_url
 
@@ -127,9 +128,13 @@ def _automated_content_check(item):
         raise ValueError("Caption is empty")
     if title.casefold() not in caption.casefold():
         caption = title + "\n\n" + caption
-    for tag in ("#CartoonTamilan", "#TamilStories", "#TamilNovels"):
-        if tag.casefold() not in caption.casefold():
-            caption += "\n" + tag
+    brand_tags = ("#CartoonTamilan", "#TamilStories", "#TamilNovels")
+    if item["platform"] == "instagram":
+        caption = feed_caption(caption, brand_tags)
+    else:
+        for tag in brand_tags:
+            if tag.casefold() not in caption.casefold():
+                caption += "\n" + tag
     if len(caption) > 2200:
         raise ValueError("Caption exceeds Instagram's 2,200-character limit")
     item["caption"] = caption
@@ -258,11 +263,18 @@ def _publish(item):
     if platform == "instagram":
         from social.instagram import (create_image_container,
                                       wait_until_container_ready, publish_container)
-        container = create_image_container(media_url, item["caption"])
-        container_id = str(container["id"])
-        wait_until_container_ready(container_id, timeout_seconds=240, poll_seconds=8)
+        try:
+            container = create_image_container(media_url, item["caption"])
+            container_id = str(container["id"])
+            wait_until_container_ready(container_id, timeout_seconds=240, poll_seconds=8)
+        except Exception as exc:
+            raise InstagramPreparationError(str(exc)) from exc
         return publish_container(container_id)
     raise ValueError("Unsupported platform")
+
+
+class InstagramPreparationError(RuntimeError):
+    """The publish endpoint has not been called."""
 
 
 def _connect_journal(path):
@@ -283,12 +295,14 @@ def _claim(connection, item):
     found = connection.execute(
         "SELECT status, remote_id FROM deliveries WHERE platform=? AND draft_id=?",
         (item["platform"], item["id"])).fetchone()
-    if found:
+    if found and found[0] != "preparation_failed":
         connection.commit()
         return {"status": "already_attempted", "previous_status": found[0],
                 "remote_id": found[1]}
     connection.execute(
-        "INSERT INTO deliveries (platform,draft_id,story_url,status,attempted_at) VALUES (?,?,?,?,?)",
+        "INSERT INTO deliveries (platform,draft_id,story_url,status,attempted_at) VALUES (?,?,?,?,?) "
+        "ON CONFLICT(platform,draft_id) DO UPDATE SET status='inflight',attempted_at=excluded.attempted_at "
+        "WHERE deliveries.status='preparation_failed'",
         (item["platform"], item["id"], item["story_url"], "inflight", _utc_now()))
     connection.commit()  # Durable before any network request.
     return None
@@ -301,25 +315,28 @@ def _finish(connection, item, status, remote_id=None):
     connection.commit()
 
 
+def _apply_cycle(item, delivery_cycle):
+    if delivery_cycle <= 0:
+        return
+    cycle_ctas = (
+        "இந்தக் கதையை இன்னும் படிக்கவில்லையா? இன்று வாசியுங்கள்!",
+        "உங்கள் அடுத்த தமிழ் வாசிப்பு இங்கே.",
+        "கதையைப் படித்து உங்கள் கருத்தைப் பகிருங்கள்!",
+        "இந்த பழைய கதைத் தொடரை மீண்டும் வாசிக்கலாம்.",
+    )
+    item["caption"] = item["caption"].rstrip() + "\n\n" + cycle_ctas[(delivery_cycle - 1) % len(cycle_ctas)]
+    item["id"] = hashlib.sha256((item["id"] + "\nrepost-cycle:" +
+                                 str(delivery_cycle)).encode("utf-8")).hexdigest()[:24]
+
+
 def run(outdir="output/v14/image_posts", *, platform="all", story_url=None,
         live=False, confirm=None, journal=JOURNAL, sender=None,
         delivery_cycle: int = 0, expected_draft_id=None):
     items = load_drafts(outdir, platform, story_url)
     if expected_draft_id and (len(items) != 1 or items[0]["id"] != expected_draft_id):
         raise ValueError("Scheduled image differs from the verified draft")
-    if delivery_cycle > 0:
-        cycle_ctas = (
-            "இந்தக் கதையை இன்னும் படிக்கவில்லையா? இன்று வாசியுங்கள்!",
-            "உங்கள் அடுத்த தமிழ் வாசிப்பு இங்கே.",
-            "கதையைப் படித்து உங்கள் கருத்தைப் பகிருங்கள்!",
-            "இந்த பழைய கதைத் தொடரை மீண்டும் வாசிக்கலாம்.",
-        )
-        suffix = cycle_ctas[(delivery_cycle - 1) % len(cycle_ctas)]
-        for item in items:
-            item["caption"] = item["caption"].rstrip() + "\n\n" + suffix
-            item["id"] = hashlib.sha256(
-                (item["id"] + "\nrepost-cycle:" + str(delivery_cycle)).encode("utf-8")
-            ).hexdigest()[:24]
+    for item in items:
+        _apply_cycle(item, delivery_cycle)
     if not live:
         return {"status": "dry_run_only", "network_calls": 0,
                 "published": False, "scheduler_running": False,
@@ -349,15 +366,17 @@ def run(outdir="output/v14/image_posts", *, platform="all", story_url=None,
                                 "remote_id": remote_id})
             except Exception as exc:
                 from social.meta_common import provider_diagnostic
-                _finish(connection, item, "uncertain")
-                results.append({"platform": item["platform"], "status": "uncertain",
+                state = "preparation_failed" if isinstance(exc, InstagramPreparationError) else "uncertain"
+                _finish(connection, item, state)
+                results.append({"platform": item["platform"], "status": state,
                                 "error_type": type(exc).__name__,
                                 "diagnostic": provider_diagnostic(exc),
-                                "action": "Check platform manually; no automatic retry"})
+                                "retry_safe": state == "preparation_failed"})
                 break
     finally:
         connection.close()
-    return {"status": ("needs_reconciliation" if any(
+    return {"status": ("preparation_failed" if any(r["status"] == "preparation_failed" for r in results)
+                       else "needs_reconciliation" if any(
                 r["status"] == "uncertain" or
                 (r["status"] == "already_attempted" and
                  r.get("previous_status") in ("inflight", "uncertain"))

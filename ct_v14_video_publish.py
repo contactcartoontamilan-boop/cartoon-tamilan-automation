@@ -9,8 +9,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import shutil
+import subprocess
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -234,13 +238,63 @@ def _publish_instagram_story(item: dict) -> dict:
     return _publish_instagram_video(item, "STORIES")
 
 
-def _publish_facebook_reel(item: dict) -> dict:
+def _duration(path):
+    return float(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=nw=1:nk=1", str(path)], text=True, timeout=30).strip())
+
+
+@contextmanager
+def _facebook_reel_file(source):
+    """Fit the Page Reels endpoint's 90s limit without splitting a Tamil cue or the outro."""
+    source = Path(source)
+    duration = _duration(source)
+    if 3 <= duration <= 90:
+        yield source
+        return
+    if not 90 < duration <= 181:
+        raise ValueError("Unexpected duration for the Facebook Reel master")
+    subtitles = source.with_name("subtitles.srt")
+    starts = []
+    for h, m, s, ms in re.findall(r"(?m)^(\d{2}):(\d{2}):(\d{2}),(\d{3}) --> ", subtitles.read_text(encoding="utf-8")):
+        starts.append(int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000)
+    if len(starts) < 3 or starts != sorted(set(starts)) or starts[0] != 0 or starts[-1] >= duration:
+        raise ValueError("Missing usable Reel narration timings")
+    outro = starts[-1]
+    boundary = max((t for t in starts[1:-1] if 60 <= t + duration - outro <= 89.8), default=None)
+    if boundary is None:
+        raise ValueError("No complete Facebook Reel excerpt between 60 and 90 seconds")
+    cuts = (f"[0:v]trim=end={boundary},setpts=PTS-STARTPTS[v1];"
+            f"[0:a]atrim=end={boundary},asetpts=PTS-STARTPTS[a1];"
+            f"[0:v]trim=start={outro},setpts=PTS-STARTPTS[v2];"
+            f"[0:a]atrim=start={outro},asetpts=PTS-STARTPTS[a2];"
+            "[v1][a1][v2][a2]concat=n=2:v=1:a=1[v][a]")
+    with tempfile.TemporaryDirectory(prefix="ct-fb-reel-") as tmp:
+        target = Path(tmp) / "reel.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(source),
+                        "-filter_complex_threads", "2", "-filter_complex", cuts,
+                        "-map", "[v]", "-map", "[a]", "-c:v", "libx264",
+                        "-threads", "2", "-preset", "veryfast", "-r", "24", "-g", "48",
+                        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                        "-ac", "2", "-ar", "48000", "-movflags", "+faststart", str(target)],
+                       check=True, timeout=600)
+        if not 60 <= _duration(target) <= 90:
+            raise ValueError("Facebook Reel length check failed")
+        yield target
+
+
+def _publish_facebook_reel(item: dict, before_finish=None) -> dict:
+    with _facebook_reel_file(item["video_file"]) as source:
+        return _upload_facebook_reel(item, source, before_finish)
+
+
+def _upload_facebook_reel(item, source, before_finish):
     page_id = os.environ["META_PAGE_ID"]
     token = os.environ["META_PAGE_ACCESS_TOKEN"]
     version = os.getenv("META_GRAPH_VERSION", "v26.0").strip()
     graph = f"https://graph.facebook.com/{version}"
     path = f"{graph}/{page_id}/video_reels"
-    size = Path(item["video_file"]).stat().st_size
+    size = source.stat().st_size
     started = _meta_response(requests.post(
         path, data={"upload_phase": "start", "access_token": token},
         timeout=(10, 60),
@@ -252,7 +306,7 @@ def _publish_facebook_reel(item: dict) -> dict:
         raise RuntimeError("Facebook returned an invalid Reel upload session")
     if not (parsed.hostname == "facebook.com" or parsed.hostname.endswith(".facebook.com")):
         raise RuntimeError("Facebook returned an unrecognized Reel upload host")
-    with Path(item["video_file"]).open("rb") as stream:
+    with source.open("rb") as stream:
         uploaded = requests.post(
             upload_url,
             headers={
@@ -273,6 +327,8 @@ def _publish_facebook_reel(item: dict) -> dict:
         raise RuntimeError(
             f"Facebook Reel video upload failed: HTTP {uploaded.status_code}{suffix}"
         )
+    if before_finish:
+        before_finish(video_id)
     finished = _meta_response(requests.post(
         path,
         data={
@@ -301,7 +357,13 @@ def _facebook_reel_status(video_id):
     phases = [state.get(k) or {} for k in ("uploading_phase", "processing_phase", "publishing_phase")]
     if state.get("video_status") == "error" or any(p.get("status") in {"failed", "error"} for p in phases):
         return "uncertain"
-    return "published" if phases[-1].get("status") == "complete" else "processing"
+    publish = phases[-1]
+    if publish.get("publish_status") == "error":
+        return "uncertain"
+    if publish.get("publish_status") == "published" or (
+            not publish.get("publish_status") and publish.get("status") in {"complete", "completed"}):
+        return "published"
+    return "processing"
 
 
 def _youtube_access_token() -> str:
@@ -466,8 +528,21 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
              datetime.now(timezone.utc).isoformat()),
         )
         connection.commit()
+        finish_id = None
+
+        def save_session(video_id):
+            nonlocal finish_id
+            connection.execute("UPDATE deliveries SET status='processing',remote_id=? "
+                               "WHERE platform=? AND draft_id=?",
+                               (video_id, platform, item["id"]))
+            connection.commit()
+            finish_id = video_id
+
         try:
-            result = (sender or _publish)(item)
+            if platform == "facebook_reel" and sender is None:
+                result = _publish_facebook_reel(item, before_finish=save_session)
+            else:
+                result = (sender or _publish)(item)
             remote_id = str(result.get("id") or "")
             if not remote_id:
                 raise RuntimeError("Platform returned no confirmed publication ID")
@@ -481,6 +556,10 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             return {"status": "processing" if state == "processing" else "completed",
                     "published": state == "published", "platform": platform, "remote_id": remote_id}
         except Exception as exc:
+            if finish_id and isinstance(exc, requests.RequestException):
+                # The finish request may have reached Meta. Poll this same ID.
+                return {"status": "processing", "published": False, "platform": platform,
+                        "remote_id": finish_id, "error_type": type(exc).__name__}
             message = str(exc)
             for name in ("META_PAGE_ACCESS_TOKEN", "YOUTUBE_CLIENT_SECRET",
                          "YOUTUBE_REFRESH_TOKEN"):
@@ -495,7 +574,7 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             )
             connection.commit()
             return {"status": "needs_reconciliation", "published": False,
-                    "platform": platform, "error_type": type(exc).__name__,
+                    "platform": platform, "remote_id": finish_id, "error_type": type(exc).__name__,
                     "error": message, "retry_safe": False,
                     "note": "Check the platform manually; no automatic retry"}
     finally:

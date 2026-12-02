@@ -122,6 +122,44 @@ class HourlyTests(unittest.TestCase):
 
 
 class ChapterAndReceiptTests(unittest.TestCase):
+    def test_remote_match_must_have_identical_caption_and_attempt_time(self):
+        from ct_v14_meta_reconcile import _matches
+        stamp = datetime.now(scheduler.IST)
+        rows = {"1": {"caption": "story", "timestamp": stamp.isoformat()},
+                "2": {"caption": "different", "timestamp": stamp.isoformat()},
+                "3": {"caption": "story", "timestamp": (stamp-timedelta(days=1)).isoformat()}}
+        self.assertEqual(_matches(rows, {"story"}, stamp), ["1"])
+
+    def test_reconciliation_updates_both_receipts_and_cannot_reuse_remote_id(self):
+        from ct_v14_meta_reconcile import _record
+        from ct_v14_social_publish import _connect_journal
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            ledger = path / "ledger.sqlite"
+            db = scheduler.init_state(path / "state.sqlite")
+            self.addCleanup(db.close)
+            journal = _connect_journal(ledger)
+            self.addCleanup(journal.close)
+            for key in ("a", "b"):
+                journal.execute("INSERT INTO deliveries VALUES ('instagram',?,?,'uncertain',NULL,'now')", (key,key))
+                db.execute("INSERT INTO jobs VALUES (?,'needs_reconciliation','now','{}')",(key,))
+            journal.commit()
+            db.commit()
+            def record(key):
+                return _record(db, {"id":key,"platform":"instagram","story_url":key}, {"id":key}, ledger, "123")
+            self.assertTrue(record("a"))
+            self.assertFalse(record("b"))
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE job_id='a'").fetchone()[0],"published")
+            self.assertEqual(journal.execute("SELECT status FROM deliveries WHERE draft_id='b'").fetchone()[0],"uncertain")
+
+    def test_facebook_completion_accepts_documented_status_and_excludes_drafts(self):
+        with patch.dict(os.environ, {"META_PAGE_ACCESS_TOKEN": "test"}), patch.object(
+                video.requests, "get"), patch.object(video, "_meta_response", side_effect=[
+                    {"status": {"publishing_phase": {"status": "completed", "publish_status": "published"}}},
+                    {"status": {"publishing_phase": {"status": "completed", "publish_status": "draft"}}}]):
+            self.assertEqual(video._facebook_reel_status("123"), "published")
+            self.assertEqual(video._facebook_reel_status("123"), "processing")
+
     def test_only_ongoing_and_consecutive_real_chapter(self):
         novels = [dict(link=f"https://cartoontamilan.in/novel/{k}/", title=k, series_status=status)
                   for k,status in (("a","ongoing"), ("b","ongoing"), ("c","completed"))]

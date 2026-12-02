@@ -159,6 +159,17 @@ class ChapterAndReceiptTests(unittest.TestCase):
                 self.assertEqual(lookup.call_count, 2)
             sender.assert_called_once()
 
+    def test_meta_diagnostics_only_disclose_codes_and_categories(self):
+        from social.meta_common import provider_diagnostic
+        diagnostic = provider_diagnostic(
+            "HTTP 400; code=100; error_subcode=2207001; message=Invalid parameter "
+            "with access token EXAMPLE-VALUE; fbtrace_id=EXAMPLE-TRACE")
+        self.assertEqual(diagnostic["http"], 400)
+        self.assertEqual(diagnostic["code"], 100)
+        self.assertEqual(diagnostic["subcode"], 2207001)
+        self.assertIn("invalid parameter", diagnostic["categories"])
+        self.assertNotIn("EXAMPLE", str(diagnostic))
+
     def test_configuration_preserves_unrelated_values_and_operator_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ".env"

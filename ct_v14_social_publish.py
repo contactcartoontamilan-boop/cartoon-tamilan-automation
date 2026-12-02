@@ -341,16 +341,18 @@ def run(outdir="output/v14/image_posts", *, platform="all", story_url=None,
                 continue
             try:
                 response = (sender or _publish)(item)
-                remote_id = str(response.get("id", ""))
+                remote_id = str(response.get("id") or "")
                 if not remote_id:
                     raise RuntimeError("API response lacks a confirmed post ID")
                 _finish(connection, item, "published", remote_id)
                 results.append({"platform": item["platform"], "status": "published",
                                 "remote_id": remote_id})
             except Exception as exc:
+                from social.meta_common import provider_diagnostic
                 _finish(connection, item, "uncertain")
                 results.append({"platform": item["platform"], "status": "uncertain",
                                 "error_type": type(exc).__name__,
+                                "diagnostic": provider_diagnostic(exc),
                                 "action": "Check platform manually; no automatic retry"})
                 break
     finally:

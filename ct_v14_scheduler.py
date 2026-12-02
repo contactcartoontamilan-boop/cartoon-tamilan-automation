@@ -362,23 +362,38 @@ def show_status(schedule_path, state_path):
 
 
 def delivery_receipts(schedule, state):
-    """Compact deployment report. Expose only statuses, public post IDs and times."""
+    """Read real delivery outcomes with dates and credential-free diagnostics."""
+    from social.meta_common import provider_diagnostic
+
     today = datetime.now(IST).date()
+    since = today - timedelta(days=1)
     by_id = {j["id"]: j for j in _jobs(schedule) if j.get("program")}
-    rows = {}
+    rows, counts, issues = {}, {}, {}
     if state.is_file():
         with closing(sqlite3.connect(state.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             for job_id, status, stamp, raw in db.execute(
                     "SELECT job_id,status,updated_at,detail FROM jobs ORDER BY updated_at"):
                 job = by_id.get(job_id)
-                if job is None or datetime.fromisoformat(stamp).astimezone(IST).date() != today:
+                day = datetime.fromisoformat(stamp).astimezone(IST).date()
+                if job is None or day < since:
                     continue
+                date = day.isoformat()
+                platform = job["platform"]
+                platform_counts = counts.setdefault(date, {}).setdefault(platform, {})
+                platform_counts[status] = platform_counts.get(status, 0) + 1
                 detail = json.loads(raw)
-                remote_id = detail.get("remote_id")
-                if detail.get("results"):
-                    remote_id = detail["results"][0].get("remote_id")
-                rows[job["platform"]] = {"status": status, "remote_id": remote_id, "at": stamp}
-    return {"date_ist": today.isoformat(), "latest_by_platform": rows}
+                receipt = (detail.get("results") or [detail])[0]
+                if status in {"needs_reconciliation", "blocked", "preflight_wait", "processing"}:
+                    issues[platform] = {
+                        "at": stamp, "status": status,
+                        "error_type": receipt.get("error_type"),
+                        "diagnostic": receipt.get("diagnostic") or provider_diagnostic(
+                            receipt.get("error") or receipt.get("message") or "")}
+                if day == today:
+                    rows[platform] = {"status": status, "remote_id": receipt.get("remote_id"),
+                                      "at": stamp, "episode": job.get("episode_number")}
+    return {"date_ist": today.isoformat(), "latest_by_platform": rows,
+            "daily_counts": counts, "recent_issues": issues}
 
 
 def main() -> int:

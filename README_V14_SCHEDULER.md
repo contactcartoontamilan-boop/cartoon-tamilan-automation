@@ -5,9 +5,10 @@ and a Facebook Page post. Each scheduled slot retains its verified queue, images
 and file hashes under `output/v14/image_posts/batches/`. Older schedule entries
 and delivery journals continue to be read.
 
-At 00:00, 08:00 and 16:00 IST the worker can prepare one episode from an ongoing
-series for Instagram Reels, Facebook Reels, YouTube Shorts and a full landscape
-YouTube reading. Missed video slots can be filled during the same IST day.
+At 09:00, 12:00 and 18:00 IST the worker releases episodes from ongoing series
+as Instagram Reels, Facebook Reels, YouTube Shorts and full landscape YouTube
+readings. It prepares the next slot ahead of time. An eligible overdue episode
+can use the next release slot, with one episode per format in each slot.
 Selection starts at episode 1, rotates across available series and requires
 the next consecutive chapter. Each platform receives a series in episode order.
 An uncertain delivery pauses later episodes of that series on that platform.

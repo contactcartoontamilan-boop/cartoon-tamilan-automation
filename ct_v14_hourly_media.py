@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from ct_v14_episode_cards import (REEL_DESCRIPTION, REEL_OUTRO,
+                                 episode_labels, overlay, readable, scene_canvas, sentence_end)
 from ct_multimedia import generate_image, generate_video, generate_voice
 from ctos.creative import render_pack
 from ctos.platforms import PLATFORM_IMAGE
@@ -74,36 +76,20 @@ def _mux_voice(video: Path, voice: Path, output: Path) -> Path:
 def _scene_picture(index, passage, cover, scene_dir, destination, used,
                    dimensions=(720, 1280)):
     """Use numbered episode artwork, then original local interlude illustrations."""
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     candidates = [scene_dir / f"scene_{index + 1:02d}.{ext}"
                   for ext in ("png", "jpg", "jpeg", "webp")]
-    if index == 0:
-        candidates.append(cover)
     for path in candidates:
-        if not path.is_file():
-            continue
-        with Image.open(path) as source:
-            picture = ImageOps.contain(source.convert("RGB"), dimensions)
-        digest = hashlib.sha256(picture.tobytes()).digest()
-        if digest not in used:
-            used.add(digest)
-            canvas = Image.new("RGB", dimensions, "#101827")
-            canvas.paste(
-                picture,
-                ((dimensions[0] - picture.width) // 2,
-                 (dimensions[1] - picture.height) // 2),
-            )
-            canvas.save(destination)
-            return
-    # Keep the episode's visual identity when numbered scene illustrations are missing.
-    # Alternate framing on its own artwork; never illustrate invented events.
-    with Image.open(cover) as original:
-        source = original.convert("RGB")
-    anchors = ((0.5, 0.5), (0.25, 0.42), (0.75, 0.45), (0.5, 0.62))
-    canvas = ImageOps.fit(source, dimensions, centering=anchors[index % len(anchors)])
-    canvas.save(destination)
-
+        if path.is_file():
+            with Image.open(path) as source:
+                digest = hashlib.sha256(source.convert("RGB").tobytes()).digest()
+                if digest not in used:
+                    used.add(digest)
+                    scene_canvas(source, dimensions, index).save(destination)
+                    return
+    with Image.open(cover) as source:
+        scene_canvas(source, dimensions, index).save(destination)
 
 
 def _speak_mixed_tamil(neural, spoken, path):
@@ -159,6 +145,8 @@ def _voice_timeline(cues, seconds, work, scene_dir, *, short=False):
             )).resolve(strict=True)
         if str(model_dir) not in sys.path:
             sys.path.insert(0, str(model_dir))
+        import onnxruntime
+        onnxruntime.disable_telemetry_events()
         from indic_tiny_tts import TinyTTSOnnx
         neural = TinyTTSOnnx.from_pretrained(str(model_dir))
         rate_target = "24000"
@@ -197,7 +185,11 @@ def _voice_timeline(cues, seconds, work, scene_dir, *, short=False):
             if clip.getnchannels() != 1 or clip.getsampwidth() != 2:
                 raise ValueError("Expected mono 16-bit narration")
             rate, count = clip.getframerate(), clip.getnframes()
-            return rate, max(60, math.ceil(24 * count / rate) + 10), clip.readframes(count)
+            from array import array
+            samples = clip.readframes(count)
+            if count < rate // 8 or max((abs(v) for v in array("h", samples)), default=0) < 200:
+                raise ValueError(f"Narration missing or silent for cue {index+1}")
+            return rate, max(60, math.ceil(24 * count / rate) + 10), samples
 
     selected, boundaries = [], [0]
     outro = make_clip(len(cues) - 1) if short else None
@@ -214,16 +206,30 @@ def _voice_timeline(cues, seconds, work, scene_dir, *, short=False):
             boundaries.append(end)
             selected.append(caption)
 
-        for index, caption in enumerate(cues[:-1] if short else cues):
-            if short and selected and boundaries[-1] + outro[1] >= seconds * 24:
-                break
-            clip = make_clip(index)
-            if short and boundaries[-1] + clip[1] + outro[1] > 180 * 24:
-                if not selected:
-                    raise ValueError("Opening narration exceeds Reel duration limit")
-                break
-            append_clip(caption, clip)
-        if short:
+        if not short:
+            for index, caption in enumerate(cues):
+                append_clip(caption, make_clip(index))
+        else:
+            append_clip(cues[0], make_clip(0))
+            pending = []
+            duration = 0
+            for index in range(1, len(cues)-1):
+                clip = make_clip(index)
+                pending.append((cues[index], clip))
+                duration += clip[1]
+                total = boundaries[-1] + outro[1]
+                if total + duration > 180*24:
+                    break
+                if not sentence_end(cues[index]) and index != len(cues)-2:
+                    continue
+                if total >= 60*24 and total + duration > seconds*24:
+                    break
+                for caption, clip in pending:
+                    append_clip(caption, clip)
+                pending.clear()
+                duration = 0
+                if boundaries[-1] + outro[1] >= seconds*24:
+                    break
             append_clip(cues[-1], outro)
     return selected, boundaries
 
@@ -363,31 +369,12 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                   output_name: str = "teaser.mp4", is_full_episode: bool = False,
                   output_size: tuple[int, int] | None = None) -> Path:
     """Render a source-faithful episode video in a requested social aspect ratio."""
-    from poster_generator import find_font, lines_for, require_tamil_shaping
-    from PIL import Image, ImageDraw, ImageFont
+    from poster_generator import require_tamil_shaping
+    from PIL import Image
     require_tamil_shaping()
 
-    title = " ".join(story["title"].split())
-    number = story.get("episode_number")
-    if not number:
-        match = re.search(
-            r"(?i)(?:episode|ep|part|எபிசோடு|பகுதி)[\s._:-]*(\d+)", title
-        )
-        if match:
-            number = match.group(1)
-    label = f"எபிசோடு {number}" if number else "தமிழ்க் கதை"
-    opening = title if len(title) <= 70 else label
-    series_source = str(
-        story.get("series_title") or story.get("series_name") or story.get("series")
-        or story.get("slug") or story.get("link") or title
-    ).strip()
-    if "://" in series_source:
-        series_source = series_source.rstrip("/").rsplit("/", 1)[-1]
-    series_name = re.sub(
-        r"(?i)(?:[-_ ]+(?:episode|ep|part|எபிசோடு|பகுதி)[-_ ]*\d+.*)$", "",
-        series_source,
-    ).replace("-", " ").replace("_", " ").strip() or title
-    series_name = " ".join(series_name.split())
+    series_name, episode_badge = episode_labels(story)
+    opening = f"{series_name}. {episode_badge}."
     palettes = (
         ("#102A43", "#65D6C4"),
         ("#2C1E4A", "#C6A8FF"),
@@ -396,20 +383,15 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
         ("#34351D", "#E9D66B"),
     )
     series_digest = hashlib.sha256(series_name.casefold().encode("utf-8")).digest()
-    series_color, series_accent = palettes[series_digest[0] % len(palettes)]
-    episode_badge = label
+    _, series_accent = palettes[series_digest[0] % len(palettes)]
     source_text = str(narration_text or story.get("summary") or "").strip()
     if not source_text:
         raise ValueError("No story text available for voice-over")
-    body_cues = _split_cues(source_text, 150)
+    body_cues = _split_cues(source_text, 105)
     if is_full_episode:
         cues = [opening, *body_cues]
     else:
-        cues = [
-            opening, *body_cues,
-            "முழுக் கதையைப் படிக்க: CartoonTamilan.in\n"
-            "முழு வீடியோ: CartoonTamilan Official YouTube Channel",
-        ]
+        cues = [opening, *body_cues, REEL_OUTRO]
 
     folder.mkdir(parents=True, exist_ok=True)
     frame_width, frame_height = output_size or (
@@ -417,7 +399,6 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
     )
     frame_size = (frame_width, frame_height)
     frames = seconds * 24
-    font = Path(find_font()).resolve()
 
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         work = Path(temp)
@@ -451,61 +432,8 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             _scene_picture(index, cue, artwork, scene_dir, image, used, frame_size)
             with Image.open(image) as source:
                 frame = source.convert("RGB")
-            draw = ImageDraw.Draw(frame)
-            if index == 0:
-                # Keep the artwork visible; give every series a consistent accent
-                # and identify this episode with a small opening badge.
-                draw.rounded_rectangle(
-                    (38, 28, frame_width - 38, 104), radius=18, fill=series_color
-                )
-                draw.rounded_rectangle(
-                    (38, 28, 51, 104), radius=6, fill=series_accent
-                )
-                badge_text = f"{series_name[:34]}  ·  {episode_badge}"
-                badge_font = None
-                for badge_size in range(25, 15, -1):
-                    candidate_font = ImageFont.truetype(
-                        str(font), badge_size, layout_engine=ImageFont.Layout.RAQM
-                    )
-                    if draw.textbbox((0, 0), badge_text, font=candidate_font)[2] <= frame_width - 130:
-                        badge_font = candidate_font
-                        break
-                if badge_font is None:
-                    badge_text = f"{series_name[:22]}  ·  {episode_badge}"
-                    badge_font = ImageFont.truetype(
-                        str(font), 16, layout_engine=ImageFont.Layout.RAQM
-                    )
-                draw.text((70, 66), badge_text, font=badge_font,
-                          anchor="lm", fill="white")
-            display_caption = " ".join(
-                part.strip() for part in cue.splitlines() if part.strip()
-            )
-            display_caption = re.sub(r"\\s+", " ", display_caption).strip()
-            cta_card = not is_full_episode and index == len(cues) - 1
-            max_caption_lines = 3 if cta_card else 2
-            font_sizes = range(34, 19, -2) if cta_card else range(38, 23, -2)
-            for size in font_sizes:
-                face = ImageFont.truetype(str(font), size, layout_engine=ImageFont.Layout.RAQM)
-                try:
-                    lines = lines_for(draw, display_caption, face, frame_width - 110)
-                except ValueError:
-                    continue
-                if len(lines) <= max_caption_lines:
-                    break
-            if len(lines) > max_caption_lines:
-                lines = lines[:max_caption_lines]
-                lines[-1] = lines[-1].rstrip(" ,;:.") + "…"
-            step = sum(face.getmetrics()) + 2
-            box_bottom = frame_height - 36
-            box_height = step * len(lines) + 24
-            box_top = max(12, box_bottom - box_height)
-            draw.rounded_rectangle((38, box_top, frame_width-38, box_bottom),
-                                   radius=16, fill="#101827")
-            top = box_top + 12
-            for line in lines:
-                draw.text((frame_width // 2, top), line, font=face,
-                          anchor="ma", fill="white")
-                top += step
+            frame = overlay(frame, cue, index, series_name, episode_badge, series_accent,
+                            outro=not is_full_episode and index == len(cues)-1)
             frame.save(image)
             inputs.extend(["-i", image.name])
             shot_frames = boundaries[index + 1] - boundaries[index]
@@ -560,6 +488,8 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                         "-movflags", "+faststart", output_name], cwd=work,
                        check=True, timeout=max(300, math.ceil(actual_seconds * 6)))
         if voiced:
+            from ct_v14_video_publish import _require_audio
+            _require_audio(work / output_name)
             (work / "narration.wav").replace(folder / "narration.wav")
         subtitles.replace(folder / "subtitles.srt")
         (work / output_name).replace(folder / output_name)
@@ -643,7 +573,7 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
         return {"status": "invalid_story_manifest", "generated": []}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     story = manifest.get("story", {})
-    title = str(story.get("title", "")).strip()
+    title = readable(story.get("title"))
     story_url = str(story.get("link", "")).strip()
     if not title or not owned_story_url(story_url):
         return {"status": "invalid_owned_story", "generated": []}
@@ -700,17 +630,7 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                     "Episode number conflicts between story metadata, title and URL"
                 )
             episode_number = candidates[0]
-            series_title = str(
-                story.get("parent_title") or story.get("series_title")
-                or story.get("series_name") or ""
-            ).strip()
-            if not series_title:
-                series_title = re.sub(
-                    r"(?i)(?:[-_ ]+(?:episode|ep|chapter|part|எபிசோடு|பகுதி)[-_ ]*\d+.*)$",
-                    "", title,
-                ).replace("-", " ").replace("_", " ").strip()
-            if not series_title:
-                raise ValueError("Series title missing; refusing to publish an unnamed episode")
+            series_title, _ = episode_labels(story)
             chapter = _chapter_text(story_url)
             full_episode_chapter = chapter
             reel_dir = target / "reel"
@@ -800,9 +720,8 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                     "#TamilStories #TamilStory #TamilAnime #CartoonTamilan"
                 ),
                 "reel_caption": (
-                    f"{title} | Episode {episode_number or ''} | Tamil Story Reel\n\n"
-                    f"முழுக் கதையைப் படிக்க: {story_url}\n"
-                    "முழு வீடியோவைப் பார்க்க: CartoonTamilan Official YouTube Channel\n\n"
+                    f"{title} | Episode {episode_number} | Tamil Story Reel\n\n"
+                    f"{REEL_DESCRIPTION}\n{story_url}\n\n"
                     "#TamilStories #TamilReels #TamilAnime #CartoonTamilan"
                 ),
                 "instagram_video_caption": (
@@ -813,8 +732,7 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 ),
                 "youtube_short_caption": (
                     f"{title} | Episode {episode_number or ''} | Tamil Story Short\n\n"
-                    f"முழுக் கதையைப் படிக்க: {story_url}\n"
-                    "முழு episode video: CartoonTamilan Official YouTube Channel\n"
+                    f"{REEL_DESCRIPTION}\n{story_url}\n"
                     "#TamilStories #YouTubeShorts #TamilStory"
                 ),
                 "voice_file": str(Path(video_rel).with_name("narration.wav")) if voiced else None,

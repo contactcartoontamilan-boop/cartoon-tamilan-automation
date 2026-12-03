@@ -28,6 +28,8 @@ def _published_media(platform, since):
         for entry in page["data"]:
             if platform == "instagram" and entry.get("media_type") != "IMAGE":
                 continue
+            if platform == "facebook_reel" and not str(entry.get("id", "")).isdigit():
+                raise ValueError("Incomplete Facebook Reel identity")
             if str(entry.get("id", "")).isdigit():
                 rows[str(entry["id"])] = entry
         paging = page.get("paging") or {}
@@ -63,7 +65,8 @@ def _verified_delivery(job, root):
         item = video._load_video(folder, platform, story)
         if item["video_sha256"] != job["video_sha256"]:
             raise ValueError("Scheduled Reel changed")
-        return item, {item["caption"]}, video.JOURNAL
+        from ct_v14_episode_cards import REEL_DESCRIPTION
+        return item, {item["caption"], item["caption"]+"\n\n"+REEL_DESCRIPTION}, video.JOURNAL
     item, = image.load_drafts(folder, platform, story)
     if item["id"] != job["source_draft_id"]:
         raise ValueError("Scheduled photo changed")
@@ -102,18 +105,69 @@ def _record(state, job, item, ledger, remote_id):
         state.execute("DETACH DATABASE ledger")
 
 
+def _duration_retry(db, job, item, ledger, media, since):
+    """Release only one corrected cut after a confirmed rejection and a complete Page lookup."""
+    from ct_episode_discovery import canonical_story
+    from ct_v14_episode_cards import readable
+
+    with closing(video._connect(ledger)):
+        pass  # Apply journal migrations before attaching it for the shared transaction.
+    db.execute("ATTACH DATABASE ? AS ledger", (str(ledger),))
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT status FROM jobs WHERE job_id=?", (job["id"],)).fetchone()
+            if prior != ("needs_reconciliation",):
+                return False
+            attempts = [r for r in db.execute(
+                "SELECT draft_id,status,remote_id,attempted_at,error,duration_retry,story_url "
+                "FROM ledger.deliveries WHERE platform='facebook_reel'")
+                if canonical_story(r[6]) == canonical_story(job["story_url"])]
+            if len(attempts) != 1:
+                return False
+            draft_id, status, remote_id, timestamp, error, retried, _ = attempts[0]
+            when = datetime.fromisoformat(timestamp)
+            code = provider_diagnostic(error)
+            if (draft_id != item["id"] or status != "uncertain" or remote_id or retried
+                    or (code.get("http"),code.get("code"),code.get("subcode")) != (400,100,1363143)
+                    or not since <= when <= datetime.now(timezone.utc)-timedelta(minutes=15)
+                    or not 90 < video._duration(item["video_file"]) <= 181):
+                return False
+            title = readable(item["story_title"]).casefold()
+            if not title:
+                return False
+            from urllib.parse import unquote
+            story = unquote(job["story_url"]).rstrip("/").casefold()
+            for row in media.values():
+                stamp = datetime.fromisoformat(row["created_time"])
+                description = unquote(row.get("description") or "").casefold()
+                if (title in description or story in description or
+                        (not description and when-timedelta(minutes=2) <= stamp <= when+timedelta(hours=2))):
+                    return False
+            db.execute("UPDATE ledger.deliveries SET status='retry_shortened', duration_retry=1 "
+                       "WHERE platform='facebook_reel' AND draft_id=?", (draft_id,))
+            detail = {"status": "retry_shortened", "published": False,
+                      "reason": "Facebook rejected the original cut; verified no published Page Reel"}
+            db.execute("UPDATE jobs SET status='retry_shortened', detail=? WHERE job_id=?",
+                       (json.dumps(detail),job["id"]))
+            return True
+    finally:
+        db.execute("DETACH DATABASE ledger")
+
+
 def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
-    since = datetime.now(timezone.utc) - timedelta(days=2)
+    now = datetime.now(timezone.utc)
+    earliest = {"instagram": now-timedelta(days=2), "facebook_reel": now-timedelta(days=7)}
     jobs = {j["id"]: j for j in _jobs(schedule) if j.get("bundle")
             and j["platform"] in {"instagram", "facebook_reel"}}
-    summary = {}
+    summary, corrections = {}, []
     if not state.is_file():
         return summary
     with _lock(schedule, "delivery", wait=True), closing(sqlite3.connect(state, timeout=30)) as db:
         pending = [jobs[key] for key, stamp in db.execute(
             "SELECT job_id,updated_at FROM jobs WHERE status='needs_reconciliation' ORDER BY updated_at DESC")
-            if key in jobs and datetime.fromisoformat(stamp) >= since]
-        for platform in ("instagram", "facebook_reel"):
+            if key in jobs and datetime.fromisoformat(stamp) >= earliest[jobs[key]["platform"]]]
+        for platform, since in earliest.items():
             selected = [j for j in pending if j["platform"] == platform]
             if not selected:
                 continue
@@ -138,6 +192,9 @@ def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
                         counts["confirmed"] += 1
                     elif matches:
                         counts["ambiguous"] += 1
+                    elif platform == "facebook_reel" and _duration_retry(db, job, item, ledger, media, since):
+                        counts["corrected_cut_queued"] += 1
+                        corrections.append((Path(root) / job["bundle"], item))
                     else:
                         counts["no_published_match"] += 1
                         if platform == "facebook_reel":
@@ -148,6 +205,13 @@ def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
                 except Exception as exc:
                     counts["inspection_error"] += 1
                     report["inspection_error"] = {"type": type(exc).__name__, **provider_diagnostic(exc)}
+    for folder, item in corrections:
+        try:
+            master = video._corrected_facebook_master(folder, item)
+            with video._facebook_reel_file(master) as cut:
+                summary["facebook_reel"]["corrected_seconds"] = round(video._duration(cut), 2)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            summary["facebook_reel"]["render_error_type"] = type(exc).__name__
     return summary
 
 

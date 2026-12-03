@@ -244,6 +244,14 @@ def _duration(path):
         "-of", "default=nw=1:nk=1", str(path)], text=True, timeout=30).strip())
 
 
+def _require_audio(path):
+    tracks = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+        "stream=codec_name", "-of", "csv=p=0", str(path)], text=True, timeout=30)
+    if tracks.strip() != "aac":
+        raise ValueError("Episode video requires an AAC audio track")
+
+
 @contextmanager
 def _facebook_reel_file(source):
     """Fit the Page Reels endpoint's 90s limit without splitting a Tamil cue or the outro."""
@@ -255,13 +263,20 @@ def _facebook_reel_file(source):
     if not 90 < duration <= 181:
         raise ValueError("Unexpected duration for the Facebook Reel master")
     subtitles = source.with_name("subtitles.srt")
-    starts = []
-    for h, m, s, ms in re.findall(r"(?m)^(\d{2}):(\d{2}):(\d{2}),(\d{3}) --> ", subtitles.read_text(encoding="utf-8")):
-        starts.append(int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000)
+    from ct_v14_episode_cards import sentence_end
+    starts, captions = [], []
+    for block in re.split(r"\n\s*\n", subtitles.read_text(encoding="utf-8").strip()):
+        match = re.search(r"(?m)^(\d{2}):(\d{2}):(\d{2}),(\d{3}) --> ", block)
+        if not match:
+            raise ValueError("Invalid Reel narration timing")
+        h, m, s, ms = map(int, match.groups())
+        starts.append(h*3600+m*60+s+ms/1000)
+        captions.append(" ".join(block.splitlines()[2:]))
     if len(starts) < 3 or starts != sorted(set(starts)) or starts[0] != 0 or starts[-1] >= duration:
         raise ValueError("Missing usable Reel narration timings")
     outro = starts[-1]
-    boundary = max((t for t in starts[1:-1] if 60 <= t + duration - outro <= 89.8), default=None)
+    boundary = max((t for i,t in enumerate(starts[1:-1]) if sentence_end(captions[i])
+                    and 60 <= t + duration - outro <= 89.8), default=None)
     if boundary is None:
         raise ValueError("No complete Facebook Reel excerpt between 60 and 90 seconds")
     cuts = (f"[0:v]trim=end={boundary},setpts=PTS-STARTPTS[v1];"
@@ -281,6 +296,45 @@ def _facebook_reel_file(source):
         if not 60 <= _duration(target) <= 90:
             raise ValueError("Facebook Reel length check failed")
         yield target
+
+
+def _corrected_facebook_master(folder, item):
+    """Render only the rejected episode from its original artwork and full transcript."""
+    import fcntl
+    from ct_v14_episode_cards import REEL_OUTRO
+    from ct_v14_hourly_media import _episode_reel
+
+    root = Path(folder).resolve()
+    long_video = _load_video(root, "youtube_full_episode", item["story_url"])
+    transcript = Path(long_video["video_file"]).with_name("subtitles.srt")
+    blocks = re.split(r"\n\s*\n", transcript.read_text(encoding="utf-8").strip())
+    chapter = " ".join(" ".join(block.splitlines()[2:]) for block in blocks[1:]).strip()
+    preview = _json_file(root / "image_post_preview.json")
+    source = []
+    for relative in preview.get("story_manifests", []):
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("Episode manifest outside scheduled batch")
+        manifest = _json_file(path)
+        if manifest["story"]["link"] == item["story_url"]:
+            artwork = (path.parent / manifest["source_artwork"]).resolve()
+            if not artwork.is_relative_to(root) or not artwork.is_file():
+                raise ValueError("Missing episode cover")
+            source.append((manifest["story"], artwork, path.parent / "scenes"))
+    if len(source) != 1 or len(chapter) < 120:
+        raise ValueError("Missing original episode for the corrected Reel")
+    story, artwork, scenes = source[0]
+    folder = root / "corrected_facebook" / item["video_sha256"]
+    folder.mkdir(parents=True, exist_ok=True)
+    master = folder / "reel.mp4"
+    with (folder / "render.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not master.is_file():
+            _episode_reel(story, artwork, folder, 85, scenes, narration_text=chapter, output_name=master.name)
+        _require_audio(master)
+        if REEL_OUTRO not in master.with_name("subtitles.srt").read_text(encoding="utf-8"):
+            raise ValueError("Missing Facebook episode outro")
+        return master
 
 
 def _publish_facebook_reel(item: dict, before_finish=None) -> dict:
@@ -450,6 +504,8 @@ def _connect(path: str | Path) -> sqlite3.Connection:
         PRIMARY KEY (platform, draft_id)
     )""")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(deliveries)")}
+    if "duration_retry" not in columns:
+        connection.execute("ALTER TABLE deliveries ADD COLUMN duration_retry INTEGER NOT NULL DEFAULT 0")
     if "error" not in columns:
         connection.execute("ALTER TABLE deliveries ADD COLUMN error TEXT")
     connection.commit()
@@ -501,7 +557,9 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
                 "SELECT story_url,status,remote_id,error,draft_id FROM deliveries WHERE platform=? "
                 "ORDER BY CASE status WHEN 'published' THEN 0 ELSE 1 END", (platform,))
             prior = next((row[1:] for row in attempts if canonical_story(row[0]) == target), None)
-        if prior:
+        recover = bool(prior and episode_once and expected_digest and platform == "facebook_reel"
+                       and prior[0] == "retry_shortened" and prior[1] is None and prior[3] == item["id"])
+        if prior and not recover:
             connection.commit()
             if platform == "facebook_reel" and prior[0] == "processing":
                 try:
@@ -519,14 +577,27 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             return {"status": "already_attempted", "published": prior[0] == "published",
                     "platform": platform, "remote_id": prior[1], "error": prior[2],
                     "retry_safe": False}
+        if recover and sender is None:
+            connection.commit()
+            corrected = _corrected_facebook_master(outdir, item)
+            from ct_v14_episode_cards import REEL_DESCRIPTION
+            item = dict(item, video_file=str(corrected), caption=item["caption"]+"\n\n"+REEL_DESCRIPTION)
+            connection.execute("BEGIN IMMEDIATE")
+        if sender is None:
+            _require_audio(item["video_file"])
         from datetime import datetime, timezone
-        connection.execute(
-            """INSERT INTO deliveries
-               (platform,draft_id,story_url,status,remote_id,attempted_at)
-               VALUES (?,?,?,?,?,?)""",
-            (platform, item["id"], story_url, "inflight", None,
-             datetime.now(timezone.utc).isoformat()),
-        )
+        stamp = datetime.now(timezone.utc).isoformat()
+        if recover:
+            updated = connection.execute(
+                "UPDATE deliveries SET status='inflight',attempted_at=? "
+                "WHERE platform=? AND draft_id=? AND status='retry_shortened' AND duration_retry=1",
+                (stamp, platform, item["id"]))
+            if updated.rowcount != 1:
+                raise ValueError("No verified Facebook duration correction is available")
+        else:
+            connection.execute(
+                "INSERT INTO deliveries(platform,draft_id,story_url,status,remote_id,attempted_at) "
+                "VALUES (?,?,?,'inflight',NULL,?)", (platform,item["id"],story_url,stamp))
         connection.commit()
         finish_id = None
 

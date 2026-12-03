@@ -82,14 +82,35 @@ class HourlyTests(unittest.TestCase):
             self.tick(timedelta(hours=hours))
             self.assertFalse(self.tick(timedelta(hours=hours, minutes=1))["results"])
         jobs = scheduler.read_jobs(self.schedule)
-        self.assertEqual(len(jobs), 48 * 2 + 6 * 4)
+        self.assertEqual(len(jobs), 48 * 2 + 7 * 4)  # Includes tomorrow morning's prepared bundle.
         self.assertEqual(len(self.sends), len(set(self.sends)))
-        self.assertEqual(len(self.sends), len(jobs) - 1)  # Only Facebook/a/2 waits.
+        self.assertEqual(len(self.sends), 48 * 2 + 6 * 4 - 1)
         self.assertEqual([x[1:] for x in self.sources if x[0] == "video"],
-                         [("a",1), ("b",1), ("c",1), ("a",2), ("b",2), ("c",2)])
+                         [("a",1), ("b",1), ("c",1), ("a",2), ("b",2), ("c",2), ("a",3)])
         statuses = scheduler.show_status(self.schedule, self.state)["recorded"]
         self.assertEqual(statuses["needs_reconciliation"], 1)
         self.assertEqual(statuses["waiting_previous_episode"], 1)
+
+    def test_prepare_ahead_and_publish_only_in_three_ist_hours(self):
+        before = self.tick(timedelta(hours=8, minutes=59))
+        self.assertEqual(before["video"]["jobs"], 4)
+        self.assertFalse([s for s in self.sends if s[1] == "youtube_short"])
+        for hour in (9, 12, 18):
+            self.tick(timedelta(hours=hour))
+            self.tick(timedelta(hours=hour, minutes=1))
+        self.assertEqual(len([s for s in self.sends if s[1] == "youtube_short"]), 3)
+        self.tick(timedelta(hours=23))
+        self.assertEqual(len([s for s in self.sends if s[1] == "youtube_short"]), 3)
+
+    def test_legacy_evening_batch_covers_new_slot_without_creating_a_fourth_episode(self):
+        j = {"id":"legacy16","program":"video","platform":"youtube_short","bundle":"batches/video/old",
+             "published":False,"scheduled_at":(self.start+timedelta(hours=16)).isoformat(),
+             "story_url":episode("a",1)["link"],"series_key":"a","episode_number":1}
+        self.assertEqual(scheduler._video_due(j).hour, 18)
+        with scheduler.init_state(self.state) as db:
+            scheduler._append(self.schedule,[j])
+            result = scheduler._plan("video",self.root,self.schedule,db,self.start+timedelta(hours=18))
+        self.assertEqual(result["slot"], "batches/video/2026-12-02/09")
 
     def test_long_render_lock_leaves_hourly_feeds_running(self):
         with scheduler._lock(self.schedule, "video"):
@@ -197,6 +218,58 @@ class ChapterAndReceiptTests(unittest.TestCase):
                 self.assertEqual(lookup.call_count, 2)
             sender.assert_called_once()
 
+    def test_tamil_series_name_and_both_outro_destinations(self):
+        from urllib.parse import quote
+        from ct_v14_episode_cards import episode_labels, readable, REEL_OUTRO, REEL_DESCRIPTION, sentence_end
+        name = "நிழல் விளையாட்டு"
+        encoded = quote(quote(name))
+        story = {"title": "எபிசோடு 1", "parent_title": name, "slug": encoded, "episode_number": 1}
+        self.assertEqual(episode_labels(story), (name, "எபிசோடு 1"))
+        self.assertEqual(readable(encoded), name)
+        self.assertEqual(readable("%FF"), "")
+        for term in ("டாட் இன்", "வீடியோவாக", "ஆடியோ", "யூடியூபில்", "ஆஃபிஷியல்"):
+            self.assertIn(term, REEL_OUTRO)
+        for destination in ("CartoonTamilan.in", "Cartoon Tamilan Official"):
+            self.assertIn(destination, REEL_DESCRIPTION)
+        self.assertTrue(sentence_end("கதவு திறந்தது!”"))
+        self.assertFalse(sentence_end("அவனது"))
+
+    def test_live_video_requires_verified_audio_before_claim(self):
+        with patch.object(video.subprocess, "check_output", return_value=""):
+            with self.assertRaisesRegex(ValueError, "audio track"):
+                video._require_audio("silent.mp4")
+
+    def test_page_rejection_releases_one_corrected_attempt(self):
+        from contextlib import closing
+        from datetime import timezone
+        from ct_v14_meta_reconcile import _duration_retry
+        story = episode("a", 1)
+        job = {"id": "scheduled", "platform": "facebook_reel", "story_url": story["link"]}
+        item = {"id": "draft", "story_url": story["link"], "video_sha256": "digest",
+                "platform": "facebook_reel", "story_title": "எழில்", "video_file": "old.mp4"}
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        journal = root / "videos.sqlite"
+        when = datetime.now(timezone.utc)-timedelta(hours=2)
+        msg = "HTTP 400 code=100 error_subcode=1363143"
+        with closing(video._connect(journal)) as led, closing(scheduler.init_state(root/"state.sqlite")) as db:
+            led.execute("INSERT INTO deliveries(platform,draft_id,story_url,status,attempted_at,error) "
+                        "VALUES ('facebook_reel','draft',?,'uncertain',?,?)", (story["link"],when.isoformat(),msg))
+            led.commit()
+            db.execute("INSERT INTO jobs VALUES ('scheduled','needs_reconciliation',?,'{}')",(when.isoformat(),))
+            db.commit()
+            since = when-timedelta(hours=1)
+            duplicate = {"123": {"created_time": when.isoformat(), "description": story["link"]}}
+            with patch.object(video,"_duration",return_value=94):
+                self.assertFalse(_duration_retry(db,job,item,journal,duplicate,since))
+                self.assertTrue(_duration_retry(db,job,item,journal,{},since))
+                self.assertFalse(_duration_retry(db,job,item,journal,{},since))
+        sender = unittest.mock.Mock(return_value={"id":"1234"})
+        args = dict(platform="facebook_reel",story_url=story["link"],live=True,journal=journal,
+                    expected_digest="digest",episode_once=True,sender=sender)
+        with patch.object(video,"_load_video",return_value=item), patch.object(video,"_require_live"):
+            self.assertTrue(video.run(**args)["published"])
+            self.assertTrue(video.run(**args)["published"])
+            sender.assert_called_once()
     def test_meta_diagnostics_only_disclose_codes_and_categories(self):
         from social.meta_common import provider_diagnostic
         diagnostic = provider_diagnostic(

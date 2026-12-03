@@ -1,6 +1,25 @@
 import os
+import re
 import time
 from .meta_common import graph_get, graph_post, required_env
+
+
+def feed_caption(text, brand_tags=()):
+    """Keep the first five hashtags, including tags written in Tamil."""
+    pattern = re.compile(r"(?<!\S)#[^\s#]+")
+    tags = list(pattern.finditer(text))
+    if len(tags) > 5:
+        for tag in reversed(tags[5:]):
+            text = text[:tag.start()] + text[tag.end():]
+        text = text.rstrip()
+    used = {tag.group().casefold() for tag in tags[:5]}
+    count = min(len(tags), 5)
+    for tag in brand_tags:
+        if count < 5 and tag.casefold() not in used:
+            text += "\n" + tag
+            used.add(tag.casefold())
+            count += 1
+    return text
 
 
 def _instagram_id_and_token():

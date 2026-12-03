@@ -110,12 +110,18 @@ def _jobs(path):
     return read_jobs(path) if path.exists() else []
 
 
-def _append(path, new):
+def _append(path, new, *, updates=None):
     # Feed and long video preparation can finish in different cron processes.
     with _lock(path, "schedule", wait=True):
         payload = (json.loads(path.read_text()) if path.exists()
                    else {"version": 14, "published": False, "jobs": []})
         ids = {j["id"] for j in _jobs(path)}
+        if updates:
+            if not updates.keys() <= ids:
+                raise ValueError("Scheduled bundle changed before assignment")
+            for job in payload["jobs"]:
+                if job["id"] in updates:
+                    job.update(updates[job["id"]])
         payload["jobs"].extend(j for j in new if j["id"] not in ids)
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -187,6 +193,48 @@ def _prepare_bundle(folder, story, kind, platforms, cycle):
     return items
 
 
+def _video_assignment(jobs, states, platforms, local, now):
+    active = [j for j in jobs if not j.get("held_for_series")]
+    occupied = {_video_due(j) for j in active}
+    legacy = {_video_due(j) for j in active if datetime.fromisoformat(j["scheduled_at"]) <= now
+              and _video_due(j) != datetime.fromisoformat(j["scheduled_at"])}
+    times = _video_times(local)
+    current = next((t for t in times if t == local and t not in occupied), None)
+    when = current or next(t for t in times if t > local and t not in legacy)
+    stalled = {j["series_key"] for j in jobs if j["platform"] in platforms and
+               states.get(j["id"]) in {"blocked", "needs_reconciliation", "waiting_previous_episode", "retry_shortened"}}
+    existing = [j for j in active if _video_due(j) == when]
+    if existing and (when <= now or any(j["series_key"] not in stalled or j["id"] in states for j in existing)):
+        return None
+    held = [j for j in jobs if j.get("held_for_series")]
+    resume = []
+    for first in held:
+        if first["series_key"] in stalled:
+            continue
+        bundle = [j for j in held if j["bundle"] == first["bundle"]]
+        earlier = [j for j in jobs if j["series_key"] == first["series_key"]
+                   and j["episode_number"] < first["episode_number"] and j["platform"] in platforms]
+        if {j["platform"] for j in bundle} == set(platforms) and all(states.get(j["id"]) == "published" for j in earlier):
+            resume = bundle
+            break
+    suffix = ""
+    if existing:
+        versions = {j["bundle"] for j in jobs if _video_due(j) == when}
+        suffix = f"-alternate-{len(versions)}"
+    return when, stalled | {j["series_key"] for j in held}, existing, resume, suffix
+
+
+def _assign_verified(schedule, db, rows, hold, resume, when):
+    # No live delivery can start between checking receipts and replacing the slot.
+    updates = {j["id"]: {"held_for_series": True} for j in hold}
+    updates.update({j["id"]: {"held_for_series": False, "scheduled_at": when.isoformat()} for j in resume})
+    with _lock(schedule, "delivery", wait=True):
+        if any(db.execute("SELECT 1 FROM jobs WHERE job_id=?", (key,)).fetchone() for key in updates):
+            return False
+        _append(schedule, rows, updates=updates)
+        return True
+
+
 def _plan(kind, outdir, schedule_path, db, now):
     with _lock(schedule_path, kind) as acquired:
         if not acquired:
@@ -195,6 +243,7 @@ def _plan(kind, outdir, schedule_path, db, now):
         states = dict(db.execute("SELECT job_id,status FROM jobs"))
         local = now.astimezone(IST).replace(minute=0, second=0, microsecond=0)
         reserved = None
+        hold, suffix = [], ""
         if kind == "feed":
             when = local
             platforms = ["instagram", "facebook"]
@@ -215,17 +264,15 @@ def _plan(kind, outdir, schedule_path, db, now):
             if not platforms:
                 return {"status": "video_platforms_disabled"}
             video_jobs = [j for j in jobs if j.get("program") == "video"]
-            occupied = {_video_due(j) for j in video_jobs}
-            legacy_slots = {_video_due(j) for j in video_jobs
-                            if datetime.fromisoformat(j["scheduled_at"]) <= now
-                            and _video_due(j) != datetime.fromisoformat(j["scheduled_at"])}
-            times = _video_times(local)
-            current = [t for t in times if t == local and t not in occupied]
-            upcoming = next(t for t in times if t > local and t not in legacy_slots)
-            when = next(iter(current), upcoming if upcoming not in occupied else None)
-            if when is None:
+            assignment = _video_assignment(video_jobs, states, platforms, local, now)
+            if assignment is None:
                 return {"status": "scheduled_due_video_slots"}
-        key = _slot_key(kind, when)
+            when, deferred, hold, resume, suffix = assignment
+            if resume:
+                changed = _assign_verified(schedule_path, db, [], hold, resume, when)
+                return {"status": "scheduled" if changed else "delivery_started",
+                        "slot": when.isoformat(), "reused_bundle": resume[0]["bundle"]}
+        key = _slot_key(kind, when) + suffix
         row = db.execute("SELECT story,attempted_at,message FROM preparation WHERE slot=?",
                          (key,)).fetchone()
         if row and now - datetime.fromisoformat(row[1]) < timedelta(minutes=5):
@@ -240,7 +287,7 @@ def _plan(kind, outdir, schedule_path, db, now):
                 story, cycle = saved
             else:
                 if kind == "video":
-                    story = next_ongoing_episode(_episode_history(jobs))
+                    story = next_ongoing_episode(_episode_history(jobs), deferred_series=deferred)
                     cycle = 0
                 else:
                     story, cycle = _feed_story(jobs, reserved)
@@ -248,14 +295,18 @@ def _plan(kind, outdir, schedule_path, db, now):
                            (json.dumps([story, cycle], ensure_ascii=False), key))
                 db.commit()
             items = _prepare_bundle(Path(outdir) / key, story, kind, platforms, cycle)
-            rows = [{"id": f"v14-{platform}-{kind}-{when:%Y%m%d%H}",
+            rows = [{"id": f"v14-{platform}-{kind}-{when:%Y%m%d%H}{suffix}",
                      "platform": platform, "program": kind, "bundle": key,
                      "scheduled_at": when.isoformat(), "published": False,
                      "story_url": story["link"], "series_key": story.get("parent_url"),
                      "series_title": story.get("parent_title"),
                      "episode_number": story.get("episode_number"),
                      "repost_round": cycle, **fields} for platform, fields in items.items()]
-            _append(schedule_path, rows)
+            if hold:
+                if not _assign_verified(schedule_path, db, rows, hold, [], when):
+                    return {"status": "delivery_started", "slot": key}
+            else:
+                _append(schedule_path, rows)
             db.execute("UPDATE preparation SET message=NULL WHERE slot=?", (key,))
             db.commit()
             return {"status": "scheduled", "slot": key, "jobs": len(rows),
@@ -304,9 +355,13 @@ def _deliver_due(outdir, schedule_path, db, now):
         local = now.astimezone(IST)
         slot = local.strftime("%Y-%m-%dT%H")
         taken = {p: key for p,key in db.execute("SELECT platform,job_id FROM video_slots WHERE slot=?", (slot,))}
-        sent_today = {}
+        sent_today, later_today = {}, {}
         for entry in jobs:
             prior = previous.get(entry["id"])
+            scheduled = datetime.fromisoformat(entry["scheduled_at"]).astimezone(IST)
+            if (entry.get("program") == "video" and not entry.get("held_for_series") and not prior
+                    and scheduled.date() == local.date() and scheduled.hour > local.hour and scheduled.hour in VIDEO_HOURS):
+                later_today.setdefault(entry["platform"], set()).add(scheduled.hour)
             if (entry.get("program") == "video" and prior and prior[0] in
                     {"published","processing","needs_reconciliation"} and
                     datetime.fromisoformat(prior[1]).astimezone(IST).date() == local.date()):
@@ -329,7 +384,7 @@ def _deliver_due(outdir, schedule_path, db, now):
             ordered_video = job.get("program") == "video"
             due = _video_due(job) if ordered_video else datetime.fromisoformat(job["scheduled_at"])
             row = previous.get(job["id"])
-            if due > now:
+            if due > now or job.get("held_for_series"):
                 continue
             predecessor = predecessors.get(job["id"])
             if predecessor and previous.get(predecessor, (None,))[0] != "published":
@@ -351,8 +406,10 @@ def _deliver_due(outdir, schedule_path, db, now):
             if ordered_video and (not row or row[0] != "processing"):
                 platform = job["platform"]
                 used = sent_today.setdefault(platform, set())
+                # Leave room for today's already prepared common releases when filling an old gap.
+                reserve = len(later_today.get(platform, ())) if due < local.replace(minute=0,second=0,microsecond=0) else 0
                 if (local.hour not in VIDEO_HOURS or taken.get(platform, job["id"]) != job["id"]
-                        or (len(used) >= len(VIDEO_HOURS) and job["id"] not in used)):
+                        or (len(used) + reserve >= len(VIDEO_HOURS) and job["id"] not in used)):
                     continue
                 db.execute("INSERT OR IGNORE INTO video_slots VALUES (?,?,?)", (slot,platform,job["id"]))
                 db.commit()
@@ -448,13 +505,23 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
     today = now.date()
     since = today - timedelta(days=1)
     by_id = {j["id"]: j for j in _jobs(schedule) if j.get("program")}
-    rows, counts, issues = {}, {}, {}
+    rows, counts, issues, facebook_backlog = {}, {}, {}, {}
     if state.is_file():
         with closing(sqlite3.connect(state.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             for job_id, status, stamp, raw in db.execute(
                     "SELECT job_id,status,updated_at,detail FROM jobs ORDER BY updated_at"):
                 job = by_id.get(job_id)
                 day = datetime.fromisoformat(stamp).astimezone(IST).date()
+                if (job and job["platform"] == "facebook_reel" and status in
+                        {"retry_shortened", "waiting_previous_episode", "needs_reconciliation", "blocked"}):
+                    pending = facebook_backlog.setdefault(status, [])
+                    record = {"episode": job.get("episode_number"), "series": job.get("series_title")}
+                    if status == "retry_shortened":
+                        folder = (Path(outdir)/job["bundle"]/"corrected_facebook"/job["video_sha256"]).resolve()
+                        if folder.is_relative_to(Path(outdir,"batches").resolve()) and (folder/"reel.mp4").is_file():
+                            from ct_v14_video_publish import _duration
+                            record["corrected_seconds"] = round(_duration(folder/"reel.mp4"),2)
+                    pending.append(record)
                 if job is None or day < since:
                     continue
                 date = day.isoformat()
@@ -473,7 +540,7 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
                     rows[platform] = {"status": status, "remote_id": receipt.get("remote_id"),
                                       "at": stamp, "episode": job.get("episode_number")}
     upcoming = next(when for when in _video_times(now) if when > now)
-    future = sorted((j for j in by_id.values() if j["program"] == "video"
+    future = sorted((j for j in by_id.values() if j["program"] == "video" and not j.get("held_for_series")
                      and datetime.fromisoformat(j["scheduled_at"]) > now),
                     key=lambda j: _video_due(j))
     prepared = None
@@ -504,7 +571,7 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
                 prepared["asset_check_error"] = type(exc).__name__
     return {"date_ist": today.isoformat(), "daily_video_slots_ist": [f"{h:02}:00" for h in VIDEO_HOURS],
             "next_video_slot_ist": upcoming.isoformat(), "prepared_episode": prepared, "latest_by_platform": rows,
-            "daily_counts": counts, "recent_issues": issues}
+            "daily_counts": counts, "recent_issues": issues, "facebook_reel_backlog": facebook_backlog}
 
 
 def main() -> int:

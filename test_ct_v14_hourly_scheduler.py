@@ -46,8 +46,8 @@ class HourlyTests(unittest.TestCase):
         self.feed += 1
         return episode("feed-series", self.feed), 0
 
-    def choose(self, history):
-        series = ("a", "b", "c")
+    def choose(self, history, *, deferred_series=()):
+        series = [k for k in ("a", "b", "c") if episode(k, 1)["parent_url"] not in deferred_series]
         s = min(series, key=lambda k: len(history.get(episode(k, 1)["parent_url"], set())))
         return episode(s, len(history.get(episode(s, 1)["parent_url"], set())) + 1)
 
@@ -84,12 +84,12 @@ class HourlyTests(unittest.TestCase):
         jobs = scheduler.read_jobs(self.schedule)
         self.assertEqual(len(jobs), 48 * 2 + 7 * 4)  # Includes tomorrow morning's prepared bundle.
         self.assertEqual(len(self.sends), len(set(self.sends)))
-        self.assertEqual(len(self.sends), 48 * 2 + 6 * 4 - 1)
+        self.assertEqual(len(self.sends), 48 * 2 + 6 * 4)
         self.assertEqual([x[1:] for x in self.sources if x[0] == "video"],
-                         [("a",1), ("b",1), ("c",1), ("a",2), ("b",2), ("c",2), ("a",3)])
+                         [("a",1), ("b",1), ("c",1), ("b",2), ("c",2), ("b",3), ("c",3)])
         statuses = scheduler.show_status(self.schedule, self.state)["recorded"]
         self.assertEqual(statuses["needs_reconciliation"], 1)
-        self.assertEqual(statuses["waiting_previous_episode"], 1)
+        self.assertEqual(statuses.get("waiting_previous_episode", 0), 0)
 
     def test_prepare_ahead_and_publish_only_in_three_ist_hours(self):
         before = self.tick(timedelta(hours=8, minutes=59))
@@ -120,6 +120,55 @@ class HourlyTests(unittest.TestCase):
         result = self.tick(timedelta(hours=9, minutes=1))
         self.assertEqual(result["video"]["jobs"], 4)
         self.assertEqual(len([s for s in self.sources if s[0] == "feed"]), 1)
+
+    def test_undelivered_batch_moves_together_when_a_series_is_behind(self):
+        platforms = ("facebook_reel", "instagram_reel", "youtube_short", "youtube_full_episode")
+        def batch(number, at):
+            story = episode("a",number)
+            return [dict(id=f"a-{number}-{p}", platform=p, program="video", bundle=f"batches/video/a{number}",
+                         story_url=story["link"], series_key=story["parent_url"], series_title="a",
+                         episode_number=number, video_sha256="digest", published=False,
+                         scheduled_at=at.isoformat(),repost_round=0) for p in platforms]
+        first = batch(1,self.start-timedelta(days=1))
+        second = batch(2,self.start+timedelta(hours=9))
+        scheduler._append(self.schedule,first+second)
+        with scheduler.init_state(self.state) as db:
+            for j in first:
+                status = "retry_shortened" if j["platform"] == "facebook_reel" else "published"
+                db.execute("INSERT INTO jobs VALUES (?,?,?,'{}')",(j["id"],status,self.start.isoformat()))
+            db.commit()
+            change = scheduler._plan("video",self.root,self.schedule,db,self.start+timedelta(hours=8))
+            self.assertEqual(change["series"], "b")
+            planned = scheduler.read_jobs(self.schedule)
+            self.assertEqual({j["id"] for j in planned if j.get("held_for_series")},{j["id"] for j in second})
+            alternatives = [j for j in planned if j.get("series_title")=="b"]
+            self.assertEqual({j["platform"] for j in alternatives},set(platforms))
+            db.execute("UPDATE jobs SET status='published' WHERE job_id=?",(first[0]["id"],))
+            db.commit()
+            resumed = scheduler._plan("video",self.root,self.schedule,db,self.start+timedelta(hours=9))
+            self.assertEqual(resumed["reused_bundle"],second[0]["bundle"])
+            active = [j for j in scheduler.read_jobs(self.schedule) if j["id"] in {x["id"] for x in second}]
+            self.assertTrue(all(not j["held_for_series"] and j["video_sha256"]=="digest"
+                                and j["scheduled_at"]==(self.start+timedelta(hours=12)).isoformat() for j in active))
+
+    def test_older_facebook_gap_leaves_capacity_for_current_evening_release(self):
+        s = episode("a",1)
+        def job(key, when, series):
+            return dict(id=key,platform="facebook_reel",program="video",bundle="batches/video/"+key,
+                        scheduled_at=when.isoformat(),published=False,story_url=s["link"],
+                        series_key=series,episode_number=1,video_sha256="digest")
+        older = job("old", self.start-timedelta(days=1),"old")
+        already = [job("sent"+str(h), self.start+timedelta(hours=h),"sent"+str(h)) for h in (0,8)]
+        evening = job("evening",self.start+timedelta(hours=18),"evening")
+        scheduler._append(self.schedule,[older,*already,evening])
+        with scheduler.init_state(self.state) as db, patch.object(scheduler,"_deliver",return_value=("published",{})) as send:
+            for j in already:
+                db.execute("INSERT INTO jobs VALUES (?,'published',?,'{}')",(j["id"],j["scheduled_at"]))
+            db.commit()
+            scheduler._deliver_due(self.root,self.schedule,db,self.start+timedelta(hours=12))
+            send.assert_not_called()
+            scheduler._deliver_due(self.root,self.schedule,db,self.start+timedelta(hours=18))
+            self.assertEqual([call.args[1]["id"] for call in send.call_args_list],["evening"])
 
     def test_queue_checkpoint_survives_schedule_write_failure(self):
         with patch.object(scheduler, "_append", side_effect=OSError("schedule busy")):

@@ -263,7 +263,7 @@ def next_feed_episode(usage, reserved_url=None, session=None):
     raise ValueError("No verified website chapter available for the hourly feed")
 
 
-def next_ongoing_episode(history, session=None):
+def next_ongoing_episode(history, session=None, *, deferred_series=()):
     """Pick one site's next consecutive chapter, rotating through ongoing series.
 
     history maps canonical series URLs to episode numbers already scheduled.
@@ -271,7 +271,7 @@ def next_ongoing_episode(history, session=None):
     """
     http = session or requests
     novels = {canonical_story(row["link"]): row for row in _catalogue(http)
-              if row.get("series_status") == "ongoing"}
+              if row.get("series_status") == "ongoing" and canonical_story(row["link"]) not in deferred_series}
     # Ties have a stable order regardless of changing popularity on the homepage.
     for key in sorted(novels, key=lambda url: (len(history.get(url, {})), url)):
         seen = history.get(key, set())

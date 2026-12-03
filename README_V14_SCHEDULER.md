@@ -10,7 +10,7 @@ as Instagram Reels, Facebook Reels, YouTube Shorts and full landscape YouTube
 readings. It prepares the next slot ahead of time. An eligible overdue episode
 can use the next release slot, with one episode per format in each slot.
 Selection starts at episode 1, rotates across available series and requires
-the next consecutive chapter. Each platform receives a series in episode order.
+the next consecutive chapter. While an earlier upload for a series awaits confirmation, newly chosen releases come from other ready series. Each platform receives a series in episode order.
 An uncertain delivery pauses later episodes of that series on that platform.
 A Facebook upload awaiting processing is checked by its existing video ID.
 

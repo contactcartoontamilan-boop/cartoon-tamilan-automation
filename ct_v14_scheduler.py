@@ -506,8 +506,18 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
     since = today - timedelta(days=1)
     by_id = {j["id"]: j for j in _jobs(schedule) if j.get("program")}
     rows, counts, issues, facebook_backlog = {}, {}, {}, {}
+    video_deliveries = []
+    slots = {f"{hour:02}:00": [] for hour in VIDEO_HOURS}
     if state.is_file():
         with closing(sqlite3.connect(state.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='video_slots'").fetchone():
+                for slot, platform, key in db.execute(
+                        "SELECT slot,platform,job_id FROM video_slots WHERE slot LIKE ? ORDER BY slot,platform",
+                        (today.isoformat()+"T%",)):
+                    hour = slot[-2:]+":00"
+                    if hour in slots:
+                        state_row = db.execute("SELECT status FROM jobs WHERE job_id=?", (key,)).fetchone()
+                        slots[hour].append({"platform": platform, "status": state_row[0] if state_row else "reserved"})
             for job_id, status, stamp, raw in db.execute(
                     "SELECT job_id,status,updated_at,detail FROM jobs ORDER BY updated_at"):
                 job = by_id.get(job_id)
@@ -536,6 +546,10 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
                         "error_type": receipt.get("error_type"),
                         "diagnostic": receipt.get("diagnostic") or provider_diagnostic(
                             receipt.get("error") or receipt.get("message") or "")}
+                if day == today and job["program"] == "video" and status == "published" and receipt.get("remote_id"):
+                    video_deliveries.append({"confirmed_ist": datetime.fromisoformat(stamp).astimezone(IST).isoformat(),
+                                             "platform": platform, "series": job.get("series_title"),
+                                             "episode": job.get("episode_number"), "remote_id": receipt["remote_id"]})
                 if day == today:
                     rows[platform] = {"status": status, "remote_id": receipt.get("remote_id"),
                                       "at": stamp, "episode": job.get("episode_number")}
@@ -571,7 +585,8 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
                 prepared["asset_check_error"] = type(exc).__name__
     return {"date_ist": today.isoformat(), "daily_video_slots_ist": [f"{h:02}:00" for h in VIDEO_HOURS],
             "next_video_slot_ist": upcoming.isoformat(), "prepared_episode": prepared, "latest_by_platform": rows,
-            "daily_counts": counts, "recent_issues": issues, "facebook_reel_backlog": facebook_backlog}
+            "daily_counts": counts, "recent_issues": issues, "facebook_reel_backlog": facebook_backlog,
+            "today_video_slots_ist": slots, "today_confirmed_videos": video_deliveries}
 
 
 def main() -> int:

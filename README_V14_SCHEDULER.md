@@ -15,7 +15,9 @@ An uncertain delivery pauses later episodes of that series on that platform.
 A Facebook upload awaiting processing is checked by its existing video ID.
 
 The local video renderer uses FFmpeg, the existing Tamil voice configuration
-and the chapter text from the website. Existing opt-in Instagram Stories and
+and the chapter text from the website. Reels close with spoken Tamil directions
+and a two-destination end card. When YouTube confirms the full reading, its
+real watch URL is added to the same episode’s short-form captions. Existing opt-in Instagram Stories and
 X feed posts use their corresponding enabled channels.
 
 ## Oracle configuration

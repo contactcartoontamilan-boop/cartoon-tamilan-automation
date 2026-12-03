@@ -66,7 +66,10 @@ def _verified_delivery(job, root):
         if item["video_sha256"] != job["video_sha256"]:
             raise ValueError("Scheduled Reel changed")
         from ct_v14_episode_cards import REEL_DESCRIPTION
-        return item, {item["caption"], item["caption"]+"\n\n"+REEL_DESCRIPTION}, video.JOURNAL
+        captions = {item["caption"], item["caption"]+"\n\n"+REEL_DESCRIPTION}
+        with closing(sqlite3.connect(video.JOURNAL.resolve().as_uri()+"?mode=ro", uri=True)) as journal:
+            captions |= {video._episode_caption(dict(item, caption=text), journal) for text in captions}
+        return item, captions, video.JOURNAL
     item, = image.load_drafts(folder, platform, story)
     if item["id"] != job["source_draft_id"]:
         raise ValueError("Scheduled photo changed")
@@ -210,7 +213,7 @@ def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
             master = video._corrected_facebook_master(folder, item)
             with video._facebook_reel_file(master) as cut:
                 summary["facebook_reel"]["corrected_seconds"] = round(video._duration(cut), 2)
-        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        except Exception as exc:
             summary["facebook_reel"]["render_error_type"] = type(exc).__name__
     return summary
 

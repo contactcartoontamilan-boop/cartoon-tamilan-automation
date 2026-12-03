@@ -298,6 +298,10 @@ def _facebook_reel_file(source):
         yield target
 
 
+class VideoPreparationError(RuntimeError):
+    """The corrected local media could not be prepared before sending."""
+
+
 def _corrected_facebook_master(folder, item):
     """Render only the rejected episode from its original artwork and full transcript."""
     import fcntl
@@ -497,6 +501,7 @@ def _connect(path: str | Path) -> sqlite3.Connection:
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(file, timeout=30)
+    connection.execute("BEGIN IMMEDIATE")
     connection.execute("""CREATE TABLE IF NOT EXISTS deliveries (
         platform TEXT NOT NULL, draft_id TEXT NOT NULL, story_url TEXT NOT NULL,
         status TEXT NOT NULL, remote_id TEXT, attempted_at TEXT NOT NULL,
@@ -510,6 +515,21 @@ def _connect(path: str | Path) -> sqlite3.Connection:
         connection.execute("ALTER TABLE deliveries ADD COLUMN error TEXT")
     connection.commit()
     return connection
+
+
+def _episode_caption(item, journal):
+    """Link only to a confirmed full YouTube reading of this specific chapter."""
+    caption = item.get("caption") or ""
+    if item["platform"] not in {"instagram_reel", "facebook_reel", "youtube_short"}:
+        return caption
+    receipt = journal.execute(
+        "SELECT remote_id FROM deliveries WHERE platform='youtube_full_episode' "
+        "AND story_url=? AND status='published' ORDER BY attempted_at DESC LIMIT 1",
+        (item["story_url"],)).fetchone()
+    if not receipt or not re.fullmatch(r"[A-Za-z0-9_-]{11}", str(receipt[0] or "")):
+        return caption
+    link = "https://www.youtube.com/watch?v=" + receipt[0]
+    return caption if link in caption else caption.rstrip() + "\n\nமுழு எபிசோடு · YouTube\n" + link
 
 
 def _publish(item: dict) -> dict:
@@ -579,10 +599,14 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
                     "retry_safe": False}
         if recover and sender is None:
             connection.commit()
-            corrected = _corrected_facebook_master(outdir, item)
+            try:
+                corrected = _corrected_facebook_master(outdir, item)
+            except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise VideoPreparationError(type(exc).__name__) from exc
             from ct_v14_episode_cards import REEL_DESCRIPTION
             item = dict(item, video_file=str(corrected), caption=item["caption"]+"\n\n"+REEL_DESCRIPTION)
             connection.execute("BEGIN IMMEDIATE")
+        item["caption"] = _episode_caption(item, connection)
         if sender is None:
             _require_audio(item["video_file"])
         from datetime import datetime, timezone

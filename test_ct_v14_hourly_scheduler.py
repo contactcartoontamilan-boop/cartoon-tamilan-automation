@@ -218,6 +218,20 @@ class ChapterAndReceiptTests(unittest.TestCase):
                 self.assertEqual(lookup.call_count, 2)
             sender.assert_called_once()
 
+    def test_only_the_same_chapters_published_reading_is_linked(self):
+        from contextlib import closing
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        item = dict(platform="instagram_reel", caption="தமிழ்", story_url=episode("a", 1)["link"])
+        with closing(video._connect(root/"video.sqlite")) as db:
+            insert = "INSERT INTO deliveries(platform,draft_id,story_url,status,remote_id,attempted_at) VALUES (?,?,?,?,?,?)"
+            db.execute(insert, ("youtube_full_episode","other",episode("a",2)["link"],"published","Abc123Def45","now"))
+            db.execute(insert, ("youtube_full_episode","same",item["story_url"],"processing","Zyx987Qrs65","now"))
+            self.assertEqual(video._episode_caption(item, db), "தமிழ்")
+            db.execute("UPDATE deliveries SET status='published' WHERE draft_id='same'")
+            caption = video._episode_caption(item, db)
+            self.assertTrue(caption.endswith("https://www.youtube.com/watch?v=Zyx987Qrs65"))
+            self.assertEqual(video._episode_caption(dict(item, caption=caption), db), caption)
+
     def test_tamil_series_name_and_both_outro_destinations(self):
         from urllib.parse import quote
         from ct_v14_episode_cards import episode_labels, readable, REEL_OUTRO, REEL_DESCRIPTION, sentence_end

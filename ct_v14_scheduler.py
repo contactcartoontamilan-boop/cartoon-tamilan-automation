@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from ct_v14_social_publish import CONFIRMATION, run
 from ct_episode_discovery import canonical_story, next_feed_episode, next_ongoing_episode
-from ct_v14_video_publish import ENABLE_FLAGS, SOURCE_PLATFORMS, run as run_video
+from ct_v14_video_publish import ENABLE_FLAGS, SOURCE_PLATFORMS, VideoPreparationError, run as run_video
 from v12_story_reader import owned_story_url
 
 SCHEDULE = Path("data/v14_scheduled_posts.json")
@@ -318,7 +318,14 @@ def _deliver_due(outdir, schedule_path, db, now):
             stream = (entry["series_key"], entry["platform"])
             predecessors[entry["id"]] = series_tail.get(stream)
             series_tail[stream] = entry["id"]
-        for job in jobs:
+        # Within a slot, obtain the long episode URL before posting its trailers.
+        def delivery_order(job):
+            when = (_video_due(job) if job.get("program") == "video"
+                    else datetime.fromisoformat(job["scheduled_at"]))
+            current_episode = (job.get("program") == "video" and when.astimezone(IST).strftime("%Y-%m-%dT%H") == slot)
+            return not current_episode, when, job["platform"] in {"instagram_reel", "facebook_reel", "youtube_short"}
+
+        for job in sorted(jobs, key=delivery_order):
             ordered_video = job.get("program") == "video"
             due = _video_due(job) if ordered_video else datetime.fromisoformat(job["scheduled_at"])
             row = previous.get(job["id"])
@@ -352,6 +359,8 @@ def _deliver_due(outdir, schedule_path, db, now):
                 taken[platform] = job["id"]
             try:
                 status, detail = _deliver(outdir, job)
+            except VideoPreparationError as exc:
+                status, detail = "preflight_wait", {"error_type": type(exc).__name__, "message": str(exc)}
             except (PermissionError, ValueError, FileNotFoundError) as exc:
                 message = str(exc)
                 status = "preflight_wait" if ("CT_V14_" in message or "environment variables" in message

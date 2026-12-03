@@ -56,6 +56,35 @@ def _matches(media, captions, when):
     return ids
 
 
+def _facebook_attempt_report(row):
+    """Inspect the existing upload without creating a container or submitting a Reel."""
+    error = (row['error'] if 'error' in row.keys() else '') or ''
+    remote_id = str(row['remote_id'] or '')
+    if not remote_id.isdigit():
+        stage = 'binary_upload' if 'Facebook Reel video upload failed' in error else 'no_saved_video_id'
+        return {'stage': stage, **provider_diagnostic(error)}
+    report = {'stage': 'video_id_saved_before_finish', **provider_diagnostic(error)}
+    try:
+        data = graph_get(remote_id, os.environ['META_PAGE_ACCESS_TOKEN'], {'fields': 'status'})
+    except Exception as exc:
+        report['status_lookup_error'] = provider_diagnostic(exc)
+        return report
+    state = data.get('status') or {}
+    known = {'complete', 'completed', 'ready', 'published', 'error', 'failed', 'pending',
+             'not_started', 'in_progress', 'processing', 'started', 'uploading', 'expired'}
+    for key in ('uploading_phase', 'processing_phase', 'publishing_phase'):
+        phase = state.get(key) or {}
+        if phase.get('status') in known:
+            report[key] = phase['status']
+        if phase.get('publish_status') in known:
+            report['publish_status'] = phase['publish_status']
+        if phase.get('errors'):
+            report[key + '_errors'] = provider_diagnostic(phase['errors'])
+    if state.get('video_status') in known:
+        report['video_status'] = state['video_status']
+    return report
+
+
 def _verified_delivery(job, root):
     folder = (root / job["bundle"]).resolve()
     if not folder.is_relative_to((root / "batches").resolve()):
@@ -185,12 +214,14 @@ def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
                 try:
                     item, captions, ledger = _verified_delivery(job, Path(root))
                     with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True)) as journal:
-                        row = journal.execute("SELECT attempted_at,status FROM deliveries WHERE platform=? AND draft_id=?",
+                        journal.row_factory = sqlite3.Row
+                        row = journal.execute("SELECT * FROM deliveries WHERE platform=? AND draft_id=?",
                                               (platform, item["id"])).fetchone()
                     if not row:
                         counts["journal_entry_missing"] += 1
                         continue
-                    matches = _matches(media, captions, datetime.fromisoformat(row[0]))
+                    attempted = datetime.fromisoformat(row["attempted_at"])
+                    matches = _matches(media, captions, attempted)
                     if len(matches) == 1 and _record(db, job, item, ledger, matches[0]):
                         counts["confirmed"] += 1
                     elif matches:
@@ -202,8 +233,10 @@ def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
                         counts["no_published_match"] += 1
                         if platform == "facebook_reel":
                             report.setdefault("master_seconds", round(video._duration(item["video_file"]), 2))
+                            if "latest_unconfirmed" not in report:
+                                report["latest_unconfirmed"] = _facebook_attempt_report(row)
                         if (platform == "instagram" and probe_image and "container_check" not in report
-                                and datetime.fromisoformat(row[0]) >= datetime.now(timezone.utc)-timedelta(hours=1)):
+                                and attempted >= datetime.now(timezone.utc)-timedelta(hours=1)):
                             report["container_check"] = _probe(item)
                 except Exception as exc:
                     counts["inspection_error"] += 1

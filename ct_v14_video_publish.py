@@ -441,8 +441,62 @@ def _youtube_access_token() -> str:
         raise RuntimeError("YouTube OAuth returned invalid JSON") from exc
     token = data.get("access_token") if isinstance(data, dict) else None
     if not response.ok or not token:
-        raise RuntimeError("YouTube OAuth refresh failed: HTTP " + str(response.status_code))
+        reason = data.get("error") if isinstance(data, dict) else None
+        reason = reason if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,60}", reason) else "unknown"
+        raise RuntimeError(f"YouTube OAuth refresh failed: HTTP {response.status_code} ({reason})")
     return str(token)
+
+
+def _youtube_resource(item):
+    status = item.get("status") or {}
+    snippet = item.get("snippet") or {}
+    upload, privacy = status.get("uploadStatus"), status.get("privacyStatus")
+    if upload in {"failed", "rejected", "deleted"}:
+        state = upload
+    elif privacy in {"private", "unlisted"}:
+        state = "scheduled" if privacy == "private" and status.get("publishAt") else privacy
+    elif upload == "processed" and privacy == "public":
+        state = "published"
+    else:
+        state = "processing" if upload == "uploaded" else "unverified"
+    result = {"state": state, "upload": upload, "privacy": privacy}
+    reason = status.get("rejectionReason") or status.get("failureReason")
+    if reason and re.fullmatch(r"[A-Za-z0-9_]{1,60}", str(reason)):
+        result["reason"] = reason
+    for key in ("channelId", "channelTitle"):
+        if snippet.get(key):
+            result[key] = snippet[key]
+    return result
+
+
+def youtube_visibility(video_ids):
+    """Check known uploads by ID without changing any video or exposing credentials."""
+    ids = list(dict.fromkeys(v for v in video_ids if re.fullmatch(r"[A-Za-z0-9_-]{11}", str(v or ""))))
+    if not ids:
+        return {}
+    if len(ids) > 50:
+        raise ValueError("YouTube accepts at most 50 IDs per status request")
+    try:
+        token = _youtube_access_token()
+        response = requests.get("https://www.googleapis.com/youtube/v3/videos",
+                                headers={"Authorization": "Bearer " + token},
+                                params={"part": "snippet,status", "id": ",".join(ids),
+                                        "fields": "items(id,snippet(channelId,channelTitle),status)"},
+                                timeout=(10, 30))
+        data = response.json()
+        if not response.ok:
+            errors = (data.get("error") or {}).get("errors") or [{}]
+            code = str(errors[0].get("reason") or "")
+            reason = code if re.fullmatch(r"[A-Za-z_]{1,60}", code) else "api_error"
+            return {v: {"state": "lookup_failed", "http": response.status_code, "reason": reason} for v in ids}
+        found = {entry["id"]: _youtube_resource(entry) for entry in data["items"] if entry.get("id") in ids}
+        return {v: found.get(v, {"state": "not_returned"}) for v in ids}
+    except (KeyError, TypeError, ValueError, RuntimeError, requests.RequestException) as exc:
+        if isinstance(exc, RuntimeError) and str(exc).startswith("YouTube OAuth refresh failed:"):
+            reason = str(exc)
+        else:
+            reason = type(exc).__name__
+        return {v: {"state": "lookup_failed", "reason": reason} for v in ids}
 
 
 def _publish_youtube_video(item: dict, *, is_short: bool) -> dict:
@@ -492,9 +546,10 @@ def _publish_youtube_video(item: dict, *, is_short: bool) -> dict:
     except ValueError as exc:
         raise RuntimeError("YouTube upload returned invalid JSON") from exc
     video_id = str(data.get("id") or "") if isinstance(data, dict) else ""
-    if not uploaded.ok or not video_id:
-        raise RuntimeError("YouTube did not confirm the uploaded Short: HTTP " + str(uploaded.status_code))
-    return {"id": video_id}
+    if not uploaded.ok or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise RuntimeError("YouTube did not confirm the uploaded video: HTTP " + str(uploaded.status_code))
+    check = _youtube_resource(data)
+    return {"id": video_id, "processing": check["state"] != "published", "youtube_status": check}
 
 
 def _connect(path: str | Path) -> sqlite3.Connection:
@@ -581,6 +636,18 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
                        and prior[0] == "retry_shortened" and prior[1] is None and prior[3] == item["id"])
         if prior and not recover:
             connection.commit()
+            if platform in {"youtube_short", "youtube_full_episode"} and prior[0] == "processing":
+                check = youtube_visibility([prior[1]]).get(prior[1], {"state": "unverified"})
+                confirmed = check["state"] == "published"
+                rejected = check["state"] in {"failed", "rejected", "deleted"}
+                if confirmed or rejected:
+                    state = "published" if confirmed else "uncertain"
+                    connection.execute(
+                        "UPDATE deliveries SET status=?,error=? WHERE platform=? AND draft_id=? AND status='processing'",
+                        (state, None if confirmed else json.dumps(check), platform, prior[3]))
+                    connection.commit()
+                return {"status": "completed" if confirmed else ("needs_reconciliation" if rejected else "processing"),
+                        "published": confirmed, "platform": platform, "remote_id": prior[1], "youtube_status": check}
             if platform == "facebook_reel" and prior[0] == "processing":
                 try:
                     state = _facebook_reel_status(prior[1])
@@ -649,7 +716,8 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             )
             connection.commit()
             return {"status": "processing" if state == "processing" else "completed",
-                    "published": state == "published", "platform": platform, "remote_id": remote_id}
+                    "published": state == "published", "platform": platform, "remote_id": remote_id,
+                    **({"youtube_status": result["youtube_status"]} if "youtube_status" in result else {})}
         except Exception as exc:
             if finish_id and isinstance(exc, requests.RequestException):
                 # The finish request may have reached Meta. Poll this same ID.

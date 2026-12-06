@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 import feedparser
@@ -51,6 +52,8 @@ def discover_news(sources, session=None, max_per_source=5):
         if len(raw) > 1024 * 1024:
             raise ValueError("RSS feed too large")
         feed = feedparser.parse(raw)
+        if not feed.version and not feed.entries:
+            raise ValueError("Source did not return an RSS or Atom feed")
         for entry in feed.entries[:max_per_source]:
             link = str(entry.get("link") or "").strip()
             parsed = urlsplit(link)
@@ -81,8 +84,8 @@ def discover_news(sources, session=None, max_per_source=5):
 def save_news(drafts, filename="output/v12/news_review_queue.json"):
     path = Path(filename)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "status": "review_only", "entries": drafts,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as temp:
+        json.dump({"generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                   "status": "review_only", "entries": drafts}, temp, ensure_ascii=False, indent=2)
+    Path(temp.name).replace(path)
     return path

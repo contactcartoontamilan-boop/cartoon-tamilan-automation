@@ -1,0 +1,22 @@
+{
+  "sources": [
+    {
+      "name": "Crunchyroll News",
+      "url": "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss",
+      "allowed_hosts": ["www.crunchyroll.com", "crunchyroll.com"],
+      "official_source_confirmed": true
+    },
+    {
+      "name": "Anime Limited",
+      "url": "https://blog.alltheanime.com/feed/",
+      "allowed_hosts": ["www.alltheanime.com", "alltheanime.com"],
+      "official_source_confirmed": true
+    },
+    {
+      "name": "GKIDS Films",
+      "url": "https://gkids.com/feed/",
+      "allowed_hosts": ["www.gkids.com"],
+      "official_source_confirmed": true
+    }
+  ]
+}

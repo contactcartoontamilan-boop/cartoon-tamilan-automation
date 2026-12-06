@@ -6,13 +6,73 @@ an unverified RSS headline into an automatic public post.
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 SOURCES = Path("data/anime_news_sources.json")
+DEFAULT_SOURCES = Path("config/anime_news_feeds.json")
 MARKER = Path("data/v14_intelligence_refresh.json")
+
+
+def channel_report(journal=None):
+    """Read deployed switches, news refresh results and actual YouTube visibility."""
+    from ct_v14_video_publish import ENABLE_FLAGS, JOURNAL, youtube_visibility
+
+    flags = {"facebook": "CT_V14_ENABLE_FACEBOOK", "instagram": "CT_V14_ENABLE_INSTAGRAM",
+             "x": "CT_V14_ENABLE_X", **ENABLE_FLAGS}
+    report = {"enabled": {platform: os.getenv(flag, "").strip().lower() == "true"
+                          for platform, flag in flags.items()},
+              "x_credentials_present": all(os.getenv(k, "").strip() for k in
+                  ("X_API_KEY", "X_API_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRET")),
+              "news": {"status": "no_refresh_record"}}
+    if MARKER.is_file():
+        try:
+            marker = json.loads(MARKER.read_text(encoding="utf-8"))
+            report["news"] = dict(marker.get("news") or {}, checked_at=marker.get("refreshed_at"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            report["news"] = {"status": "unreadable_refresh_record"}
+    path = Path(journal or JOURNAL)
+    report["youtube"] = []
+    if path.is_file():
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute(
+                "SELECT platform, remote_id, attempted_at, status FROM deliveries "
+                "WHERE platform IN ('youtube_short','youtube_full_episode') AND remote_id IS NOT NULL "
+                "ORDER BY attempted_at DESC LIMIT 20").fetchall()
+        remote = youtube_visibility(row[1] for row in rows)
+        report["youtube"] = [{"platform": p, "video_id": v, "attempted_at": stamp,
+                              "journal": state, **remote.get(v, {"state": "invalid_video_id"})}
+                             for p,v,stamp,state in rows]
+    return report
+
+
+def _refresh_news_sources(sources, queue_path=Path("output/v12/news_review_queue.json")):
+    from v12_news import discover_news, save_news
+
+    previous = json.loads(queue_path.read_text(encoding="utf-8")).get("entries", []) if queue_path.is_file() else []
+    entries, checks = {}, []
+    successes = 0
+    for source in sources[:10]:
+        url = source.get("url")
+        try:
+            drafts = discover_news([source])
+            checks.append({"source": source.get("name"), "status": "ok", "items": len(drafts)})
+            successes += 1
+        except Exception as exc:
+            checks.append({"source": source.get("name"), "status": "failed", "error": type(exc).__name__})
+            drafts = [row for row in previous if row.get("source_feed") == url]
+        for row in drafts:
+            entries.setdefault(row["source_link"], row)
+    if successes:
+        save_news(list(entries.values()), queue_path)
+    status = ("review_queue_refreshed" if successes == len(checks) else
+              "partial_refresh" if successes else "refresh_failed")
+    return {"status": status, "items": len(entries), "sources": checks, "publishing": "review_only"}
 
 
 def refresh_intelligence() -> dict:
@@ -23,8 +83,10 @@ def refresh_intelligence() -> dict:
             state = json.loads(MARKER.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             state = {}
+    config = SOURCES if SOURCES.is_file() else DEFAULT_SOURCES
+    config_version = [str(config), config.stat().st_mtime_ns] if config.is_file() else None
     stamp = state.get("refreshed_at")
-    if stamp:
+    if stamp and state.get("news_config") == config_version:
         try:
             if now - datetime.fromisoformat(stamp) < timedelta(hours=1):
                 return {"status": "already_refreshed_this_hour",
@@ -35,16 +97,13 @@ def refresh_intelligence() -> dict:
 
     news_result = {"status": "sources_not_configured", "items": 0}
     try:
-        if SOURCES.is_file():
-            payload = json.loads(SOURCES.read_text(encoding="utf-8"))
+        if config.is_file():
+            payload = json.loads(config.read_text(encoding="utf-8"))
             sources = payload.get("sources") if isinstance(payload, dict) else None
             if not isinstance(sources, list):
                 raise ValueError("anime news config must contain a sources list")
             if sources:
-                from v12_news import discover_news, save_news
-                drafts = discover_news(sources)
-                save_news(drafts)
-                news_result = {"status": "review_queue_refreshed", "items": len(drafts)}
+                news_result = _refresh_news_sources(sources)
             else:
                 news_result = {"status": "no_sources_configured", "items": 0}
     except Exception as exc:
@@ -69,7 +128,7 @@ def refresh_intelligence() -> dict:
             analytics_result = {"status": "refresh_failed",
                                 "error_type": type(exc).__name__}
 
-    state = {"refreshed_at": now.isoformat(), "news": news_result,
+    state = {"refreshed_at": now.isoformat(), "news_config": config_version, "news": news_result,
              "analytics": analytics_result}
     MARKER.parent.mkdir(parents=True, exist_ok=True)
     temp = MARKER.with_suffix(MARKER.suffix + ".tmp")

@@ -356,3 +356,38 @@ class ChapterAndReceiptTests(unittest.TestCase):
             path.write_text(new)
             configure_flags(path)
             self.assertEqual(path.read_text(),new)
+
+    def test_youtube_waits_for_public_processed_video_without_uploading_again(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        rid = "Abc123Def45"
+        item = {"id": "draft", "platform": "youtube_full_episode", "story_url": episode("a", 1)["link"],
+                "caption": "Episode 1", "video_sha256": "digest"}
+        args = dict(journal=root/"deliveries.sqlite", outdir=root, platform=item["platform"],
+                    story_url=item["story_url"], live=True)
+        sender = unittest.mock.Mock(return_value={"id": rid, "processing": True})
+        def check(privacy, upload):
+            return video._youtube_resource({"status": {"privacyStatus": privacy, "uploadStatus": upload}})
+        with patch.object(video, "_load_video", return_value=item), patch.object(video, "_require_live"), \
+             patch.object(video, "youtube_visibility", side_effect=[{rid: check("private","processed")},
+                                                                   {rid: check("public","processed")}]):
+            self.assertEqual(check("public", "uploaded")["state"], "processing")
+            self.assertFalse(video.run(**args, sender=sender)["published"])
+            self.assertFalse(video.run(**args, sender=sender)["published"])
+            self.assertTrue(video.run(**args, sender=sender)["published"])
+        sender.assert_called_once()
+
+    def test_news_preserves_other_sources_if_one_feed_fails(self):
+        from ct_v14_operations import _refresh_news_sources
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        queue = Path(tmp.name)/"queue.json"
+        a, b = {"name":"A","url":"https://a.example/rss"}, {"name":"B","url":"https://b.example/rss"}
+        old = {"source_feed":b["url"], "source_link":"https://b.example/old"}
+        new = {"source_feed":a["url"], "source_link":"https://a.example/new"}
+        queue.write_text(json.dumps({"entries":[old]}))
+        with patch("v12_news.discover_news", side_effect=[[new], ValueError("unavailable")]):
+            result = _refresh_news_sources([a,b], queue)
+        self.assertEqual(result["status"], "partial_refresh")
+        self.assertEqual(json.loads(queue.read_text())["entries"], [new,old])

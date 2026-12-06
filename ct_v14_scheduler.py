@@ -600,7 +600,10 @@ def main() -> int:
     parser.add_argument("--receipts", action="store_true", help="Print today's latest per-platform receipt")
     args = parser.parse_args()
     if args.receipts:
-        print(json.dumps(delivery_receipts(args.schedule, args.state, args.outdir)))
+        from ct_v14_operations import channel_report
+        result = delivery_receipts(args.schedule, args.state, args.outdir)
+        result["channels"] = channel_report()
+        print(json.dumps(result))
         return 0
     if args.status:
         print(json.dumps(show_status(args.schedule, args.state), ensure_ascii=False, indent=2))

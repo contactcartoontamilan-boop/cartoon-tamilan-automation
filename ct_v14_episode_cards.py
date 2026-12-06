@@ -161,11 +161,19 @@ def overlay(frame, cue, index, series, badge, accent, *, outro=False):
             y = _text(draw, badge, left, y, width, int(base*.040), 1, accent, bold=True)
             _text(draw, series, left, y+6, width, int(base*.055), 3, "white", bold=True)
         return frame
+    return Image.alpha_composite(frame.convert("RGBA"), subtitle_panel(frame.size, cue)).convert("RGB")
+
+
+def subtitle_panel(size, cue):
+    """Use the same Tamil caption plate over a moving clip or an illustration."""
+    w, h = size
+    portrait = h > w
+    left, right = int(w*.075), int(w*(.82 if portrait else .92))
+    base = min(w, h)
     top = int(h*(.605 if portrait else .64))
-    panel = Image.new("RGBA", frame.size)
+    panel = Image.new("RGBA", size)
     pd = ImageDraw.Draw(panel)
     bottom = min(h-int(h*.075), top+int(base*.31))
     pd.rounded_rectangle((left-16,top-9,right+12,bottom), radius=16, fill=(7,18,33,217))
-    frame = Image.alpha_composite(frame.convert("RGBA"),panel).convert("RGB")
-    _text(ImageDraw.Draw(frame), cue, left, top+7, width, int(base*.042), 4, "white")
-    return frame
+    _text(pd, cue, left, top+7, right-left, int(base*.042), 4, "white")
+    return panel

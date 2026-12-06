@@ -22,6 +22,7 @@ MARKER = Path("data/v14_intelligence_refresh.json")
 def channel_report(journal=None):
     """Read deployed switches, news refresh results and actual YouTube visibility."""
     from ct_v14_video_publish import ENABLE_FLAGS, JOURNAL, youtube_visibility
+    from ct_v14_open_generative_ai import studio_status
 
     flags = {"facebook": "CT_V14_ENABLE_FACEBOOK", "instagram": "CT_V14_ENABLE_INSTAGRAM",
              "x": "CT_V14_ENABLE_X", **ENABLE_FLAGS}
@@ -29,7 +30,8 @@ def channel_report(journal=None):
                           for platform, flag in flags.items()},
               "x_credentials_present": all(os.getenv(k, "").strip() for k in
                   ("X_API_KEY", "X_API_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRET")),
-              "news": {"status": "no_refresh_record"}}
+              "news": {"status": "no_refresh_record"},
+              "open_generative_ai": studio_status()}
     if MARKER.is_file():
         try:
             marker = json.loads(MARKER.read_text(encoding="utf-8"))

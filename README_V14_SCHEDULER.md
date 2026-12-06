@@ -20,6 +20,39 @@ and a two-destination end card. When YouTube confirms the full reading, its
 real watch URL is added to the same episode’s short-form captions. Existing opt-in Instagram Stories and
 X feed posts use their corresponding enabled channels.
 
+## Open-Generative-AI episode scenes
+
+On a phone, open the [official Studio](https://muapi.ai/open-generative-ai).
+Choose **Video** to make a clip or **Image** for a still. The hosted Studio
+uses Muapi credits. CartoonTamilan processes your exported files locally.
+
+From the Oracle project directory, get the exact episode's numbered Tamil
+narration cues. Replace the example URL with the chapter you are preparing.
+
+```bash
+.venv/bin/python ct_v14_open_generative_ai.py brief \
+  'https://cartoontamilan.in/chapter/natchathirangalin-kudumbam-episode-26/' > episode-brief.json
+```
+
+For the cues you want to illustrate, copy your reviewed MP4, PNG, JPEG or
+WebP exports to Oracle. Pass them in cue order before that episode's render.
+
+```bash
+.venv/bin/python ct_v14_open_generative_ai.py import-scenes episode-brief.json scene-01.mp4 scene-02.png
+```
+
+Files are registered under `private/open_generative_ai/`. The next render
+matches the chapter and the exact Tamil cue. It keeps clip motion, plays the
+episode narration, and uses the existing artwork for other cues. Each new
+chapter video bundle also includes `studio_scene_brief.json` alongside its
+media folders. Uploaded episodes retain their existing media and receipts.
+
+For local image generation, use the existing `ct_v14_scene_art.py` command
+with `--provider open-generative-ai --generate` and its usual storyboard,
+bible and review options. It uses the Studio's installed `sd-cli` and model.
+Set `CT_V14_STUDIO_SD_CLI` and `CT_V14_STUDIO_MODEL` for custom locations.
+Run `.venv/bin/python ct_v14_open_generative_ai.py status` to check both.
+
 ## Oracle configuration
 
 Deploy this branch to the isolated V14 checkout and set private values in the

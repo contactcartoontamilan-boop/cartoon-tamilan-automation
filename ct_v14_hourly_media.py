@@ -20,7 +20,9 @@ from urllib.parse import urlsplit
 import requests
 
 from ct_v14_episode_cards import (REEL_DESCRIPTION, REEL_OUTRO,
-                                 episode_labels, overlay, readable, scene_canvas, sentence_end)
+                                 episode_labels, overlay, readable, scene_canvas, sentence_end,
+                                 subtitle_panel)
+from ct_v14_open_generative_ai import episode_scenes, scene_brief, supports_chapter
 from ct_multimedia import generate_image, generate_video, generate_voice
 from ctos.creative import render_pack
 from ctos.platforms import PLATFORM_IMAGE
@@ -367,10 +369,11 @@ def _create_reel_sound_design(music_path: Path, effects_path: Path,
 def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                   scene_dir: Path, *, narration_text: str | None = None,
                   output_name: str = "teaser.mp4", is_full_episode: bool = False,
-                  output_size: tuple[int, int] | None = None) -> Path:
+                  output_size: tuple[int, int] | None = None,
+                  studio_scenes: dict[int, Path] | None = None) -> Path:
     """Render a source-faithful episode video in a requested social aspect ratio."""
     from poster_generator import require_tamil_shaping
-    from PIL import Image
+    from PIL import Image, ImageOps
     require_tamil_shaping()
 
     series_name, episode_badge = episode_labels(story)
@@ -427,18 +430,41 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
         subtitles = work / "subtitles.srt"
         subtitles.write_text("\n".join(blocks), encoding="utf-8")
         inputs, filters, used = [], [], set()
+        input_count = 0
         for index, cue in enumerate(cues):
             image = work / f"shot_{index}.png"
-            _scene_picture(index, cue, artwork, scene_dir, image, used, frame_size)
-            with Image.open(image) as source:
-                frame = source.convert("RGB")
+            outro = not is_full_episode and index == len(cues)-1
+            asset = studio_scenes.get(index) if studio_scenes and index > 0 and not outro else None
+            shot_frames = boundaries[index + 1] - boundaries[index]
+            stream = input_count
+            if asset and asset.suffix == ".mp4":
+                subtitle_panel(frame_size, cue).save(image)
+                inputs.extend(["-protocol_whitelist", "file", "-f", "mov", "-i", str(asset),
+                               "-i", image.name])
+                input_count += 2
+                filters.append(
+                    f"[{stream}:V:0]setpts=PTS-STARTPTS,fps=24,"
+                    f"scale={frame_width}:{frame_height}:force_original_aspect_ratio=decrease:"
+                    f"force_divisible_by=2,pad={frame_width}:{frame_height}:(ow-iw)/2:(oh-ih)/2:"
+                    f"color=0x0b1420,setsar=1,tpad=stop_mode=clone:stop={shot_frames},"
+                    f"trim=end_frame={shot_frames},setpts=PTS-STARTPTS[clip{index}];"
+                    f"[clip{index}][{stream+1}:v]overlay=eof_action=repeat,format=yuv420p[s{index}]"
+                )
+                continue
+            if asset:
+                with Image.open(asset) as source:
+                    frame = ImageOps.pad(source.convert("RGB"), frame_size, color="#0b1420")
+            else:
+                _scene_picture(index, cue, artwork, scene_dir, image, used, frame_size)
+                with Image.open(image) as source:
+                    frame = source.convert("RGB")
             frame = overlay(frame, cue, index, series_name, episode_badge, series_accent,
-                            outro=not is_full_episode and index == len(cues)-1)
+                            outro=outro)
             frame.save(image)
             inputs.extend(["-i", image.name])
-            shot_frames = boundaries[index + 1] - boundaries[index]
+            input_count += 1
             filters.append(
-                f"[{index}:v]zoompan=z='1+0.04*on/{shot_frames}':"
+                f"[{stream}:v]zoompan=z='1+0.04*on/{shot_frames}':"
                 f"x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d={shot_frames}:"
                 f"s={frame_width}x{frame_height}:fps=24,setsar=1,format=yuv420p[s{index}]"
             )
@@ -455,7 +481,7 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             _create_reel_sound_design(music_path, effects_path, boundaries, cues)
         if voiced:
             inputs.extend(["-i", "narration.wav"])
-            voice_index = len(cues)
+            voice_index = input_count
             if sound_design_enabled:
                 inputs.extend(["-i", music_path.name, "-i", effects_path.name])
                 music_index = voice_index + 1
@@ -636,16 +662,21 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
             reel_dir = target / "reel"
             long_dir = target / "youtube_full_episode"
             scene_dir = manifest_path.parent / "scenes"
+            source_cues = _split_cues(chapter, 105)
+            studio_scenes = episode_scenes(story_url, source_cues)
+            if supports_chapter(story_url):
+                brief_path = target / "studio_scene_brief.json"
+                _write_json(brief_path, scene_brief(story_url, source_cues))
             reel_path = _episode_reel(
                 story, poster, reel_dir, reel_seconds, scene_dir,
-                narration_text=chapter, output_name="instagram_reel_9x16.mp4",
+                narration_text=chapter, output_name="instagram_reel_9x16.mp4", studio_scenes=studio_scenes,
             )
             # Instagram feed video uses the same chapter excerpt in a 4:5 canvas.
             instagram_dir = target / "instagram_video"
             instagram_path = _episode_reel(
                 story, poster, instagram_dir, reel_seconds, scene_dir,
                 narration_text=chapter, output_name="instagram_video_4x5.mp4",
-                output_size=(720, 900),
+                output_size=(720, 900), studio_scenes=studio_scenes,
             )
             # The same vertical master is valid for YouTube Shorts; keep a named copy
             # and matching sidecars so it can be queued independently per platform.
@@ -662,7 +693,7 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 story, poster, long_dir, long_seconds, scene_dir,
                 narration_text=full_episode_chapter,
                 output_name="youtube_full_episode_16x9.mp4",
-                is_full_episode=True,
+                is_full_episode=True, studio_scenes=studio_scenes,
             )
             video_path = reel_path
             outputs = (video_path, instagram_path, short_path, long_path)
@@ -744,7 +775,8 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 "status": "draft_review_required",
                 "published": False,
                 "requires_human_review": True,
-                "story_accuracy": "narration uses extracted owned chapter text verbatim; artwork is motion-comic stills",
+                "studio_scene_count": len(studio_scenes),
+                "story_accuracy": "narration uses extracted owned chapter text verbatim",
             }]
             preview["multimedia_generation"] = {
                 "status": "generated_local_episode_videos",

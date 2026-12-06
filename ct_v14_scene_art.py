@@ -1,4 +1,4 @@
-"""V14 review-gated original scene-art generation using local ComfyUI.
+"""V14 review-gated original scene-art generation with local image engines.
 
 Default mode creates grounded prompt drafts. Explicit opt-in generation requires
 a verified story bible, licensed model and rights/copy confirmations. Realistic
@@ -14,6 +14,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from ct_v14_open_generative_ai import generate_local_scene
 from ctos.v14_story import validate_scene_images
 from story_bible_v10 import validate_bible
 from v12_story_reader import owned_story_url
@@ -85,7 +86,9 @@ def prepare_scene_art(storyboard: dict, *, story_url: str, title: str,
                       generate: bool = False, rights_confirmed: bool = False,
                       story_reviewed: bool = False, model_license_confirmed: bool = False,
                       style: str = "realistic_cinematic",
-                      seed: int = 20261113, generator=None) -> dict:
+                      seed: int = 20261113, generator=None, provider: str = "comfyui") -> dict:
+    if provider not in ("comfyui", "open-generative-ai"):
+        raise ValueError("Unknown local scene art provider")
     prompts = scene_prompts(
         storyboard, story_url=story_url, title=title, bible=bible, style=style)
     folder = Path(outdir).resolve()
@@ -102,9 +105,12 @@ def prepare_scene_art(storyboard: dict, *, story_url: str, title: str,
     generated = []
     if generate:
         if not 0 <= seed < 2**32 - len(prompts):
-            raise ValueError("Invalid ComfyUI base seed")
+            raise ValueError("Invalid scene art base seed")
         if generator is None:
-            from comfyui_art_v9 import generate as generator
+            if provider == "open-generative-ai":
+                generator = generate_local_scene
+            else:
+                from comfyui_art_v9 import generate as generator
         for row in prompts:
             path = folder / f"scene_{row['scene']:02d}.png"
             result = Path(generator(row["prompt"], path, seed=seed + row["scene"]))
@@ -118,6 +124,7 @@ def prepare_scene_art(storyboard: dict, *, story_url: str, title: str,
     report = {
         "version": 14, "story_url": story_url, "scene_count": len(prompts),
         "style": style,
+        "provider": provider,
         "prompt_file": "scene_prompts.json",
         "scene_images": [Path(p).name for p in generated],
         "image_generation": "generated_needs_visual_review" if generate else "prompts_only",
@@ -135,13 +142,14 @@ def prepare_scene_art(storyboard: dict, *, story_url: str, title: str,
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="V14 verified story → realistic/ anime ComfyUI scene art (review only)")
+        description="Generate original scene artwork from a verified V14 storyboard")
     parser.add_argument("--storyboard", required=True)
     parser.add_argument("--story-url", required=True)
     parser.add_argument("--title", required=True)
     parser.add_argument("--bible", default="data/story_bibles_v10.json")
     parser.add_argument("--outdir", default="output/v14/scene_art")
     parser.add_argument("--generate", action="store_true")
+    parser.add_argument("--provider", choices=("comfyui", "open-generative-ai"), default="comfyui")
     parser.add_argument("--style", choices=tuple(STYLE_GUIDANCE),
                         default="realistic_cinematic",
                         help="Visual style for prompts and generated images (default: realistic_cinematic)")
@@ -160,7 +168,7 @@ def main(argv=None) -> int:
         generate=args.generate, rights_confirmed=args.rights_confirmed,
         story_reviewed=args.story_reviewed,
         model_license_confirmed=args.model_license_confirmed,
-        style=args.style, seed=args.seed)
+        style=args.style, seed=args.seed, provider=args.provider)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

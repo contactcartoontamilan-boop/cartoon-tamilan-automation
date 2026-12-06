@@ -11,6 +11,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ct_v14_open_generative_ai import STUDIO_URL
+
 PLATFORMS = ("instagram", "facebook", "pinterest", "threads", "x",
              "linkedin", "telegram", "youtube")
 REAL_ADAPTERS = {"instagram", "facebook", "telegram"}
@@ -107,6 +109,7 @@ th{{color:#d4e2fa}}strong{{color:#ffd28a}}</style></head><body>
 <div class="stat">Extracted chapters: {int(report['story_chapters_extracted'])}</div>
 <div class="stat">Scene art images: {int(report['scene_images_generated'])}</div>
 <div class="stat">Video workflows waiting: {int(report['video_workflows_waiting_for_mp4'])}</div>
+<p><a href="{STUDIO_URL}" style="color:#9edcff">Open-Generative-AI Studio</a> · Episode images and video clips</p>
 <h2>Platform readiness</h2>
 <table><thead><tr><th>Platform</th><th>Drafts</th><th>Integration</th><th>Live status</th></tr></thead>
 <tbody>{body}</tbody></table>

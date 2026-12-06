@@ -178,6 +178,32 @@ class HourlyTests(unittest.TestCase):
         self.assertEqual(scheduler.next_ongoing_episode.call_count, 1)
         self.assertEqual(len(scheduler.read_jobs(self.schedule)), 6)
 
+    def test_one_series_with_stuck_facebook_still_sends_youtube_and_instagram_in_order(self):
+        platforms = ("facebook_reel", "instagram_reel", "youtube_short", "youtube_full_episode")
+        story = episode("a", 1)
+        earlier = [dict(id="first-"+p, platform=p, program="video", bundle="batches/video/first",
+                        scheduled_at=(self.start-timedelta(days=1)).isoformat(), published=False,
+                        series_key=story["parent_url"], series_title="a", episode_number=1,
+                        story_url=story["link"], video_sha256="digest") for p in platforms]
+        scheduler._append(self.schedule, earlier)
+        def only_series(history, *, deferred_series):
+            if story["parent_url"] in deferred_series:
+                raise discovery.NoReadyEpisode("all available series deferred")
+            return episode("a", max(history[story["parent_url"]]) + 1)
+        scheduler.next_ongoing_episode.side_effect = only_series
+        with scheduler.init_state(self.state) as db:
+            for j in earlier:
+                old = "needs_reconciliation" if j["platform"] == "facebook_reel" else "published"
+                db.execute("INSERT INTO jobs VALUES (?,?,?,'{}')", (j["id"], old, j["scheduled_at"]))
+            db.commit()
+            self.assertEqual(scheduler._plan("video", self.root, self.schedule, db,
+                                             self.start+timedelta(hours=8))["episode"], 2)
+            results = scheduler._deliver_due(self.root, self.schedule, db, self.start+timedelta(hours=9))
+        new_jobs = {j["id"]:j["platform"] for j in scheduler.read_jobs(self.schedule)}
+        by_platform = {new_jobs[r["id"]]: r["status"] for r in results}
+        self.assertEqual(by_platform.pop("facebook_reel"), "waiting_previous_episode")
+        self.assertEqual(by_platform, dict.fromkeys(platforms[1:], "published"))
+
     def test_verified_old_receipt_counts_as_published_and_root_stays_compatible(self):
         s = episode("old", 1)
         job = dict(id="legacy", platform="facebook", scheduled_at=self.start.isoformat(),
@@ -391,3 +417,17 @@ class ChapterAndReceiptTests(unittest.TestCase):
             result = _refresh_news_sources([a,b], queue)
         self.assertEqual(result["status"], "partial_refresh")
         self.assertEqual(json.loads(queue.read_text())["entries"], [new,old])
+
+    def test_public_channel_feed_confirms_ids_but_unlisted_link_does_not(self):
+        channel = "UC" + "Z"*22
+        first, last = "Abc123Def45", "Zyx987Qrs65"
+        public = unittest.mock.Mock(ok=True)
+        public.json.return_value = {"type":"video", "author_name":"Cartoon Tamilan",
+                                    "author_url":"https://www.youtube.com/channel/" + channel}
+        feed = unittest.mock.Mock()
+        feed.content = (f'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015">'
+                        f'<entry><yt:videoId>{last}</yt:videoId><yt:channelId>{channel}</yt:channelId></entry></feed>').encode()
+        with patch.object(video.requests, "get", side_effect=[public, feed]):
+            result = video._public_youtube_status([first, last], "insufficientPermissions")
+        self.assertEqual(result[first]["state"], "link_accessible")
+        self.assertEqual(result[last]["state"], "published")

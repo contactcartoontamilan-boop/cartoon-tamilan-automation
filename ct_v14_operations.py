@@ -36,6 +36,14 @@ def channel_report(journal=None):
             report["news"] = dict(marker.get("news") or {}, checked_at=marker.get("refreshed_at"))
         except (OSError, ValueError, TypeError, AttributeError):
             report["news"] = {"status": "unreadable_refresh_record"}
+    config = SOURCES if SOURCES.is_file() else DEFAULT_SOURCES
+    if config.is_file():
+        try:
+            supplied = json.loads(config.read_text(encoding="utf-8")).get("sources", [])
+            report["news"]["configured_count"] = len(supplied)
+            report["news"]["configuration"] = "operator" if config == SOURCES else "project"
+        except (OSError, ValueError, TypeError, AttributeError):
+            report["news"]["configuration"] = "unreadable"
     path = Path(journal or JOURNAL)
     report["youtube"] = []
     if path.is_file():

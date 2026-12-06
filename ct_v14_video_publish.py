@@ -469,6 +469,67 @@ def _youtube_resource(item):
     return result
 
 
+def _public_youtube_status(ids, reason):
+    """Use public YouTube links and the channel's published feed under upload-only consent."""
+    from xml.etree import ElementTree
+    from bs4 import BeautifulSoup
+
+    results = {v: {"state": "unverified", "owner_lookup": reason} for v in ids}
+    channel_id = os.getenv("YOUTUBE_CHANNEL_ID", "").strip()
+    channel_name = None
+    try:
+        for v in ids[:2]:
+            response = requests.get("https://www.youtube.com/oembed",
+                                    params={"url": "https://www.youtube.com/watch?v=" + v, "format": "json"},
+                                    timeout=(5, 12))
+            if not response.ok:
+                results[v]["public_lookup_http"] = response.status_code
+                continue
+            info = response.json()
+            if info.get("type") != "video" or not info.get("author_name"):
+                continue
+            channel_name = info["author_name"]
+            results[v].update(state="link_accessible", channelTitle=channel_name)
+            author = urlsplit(info.get("author_url") or "")
+            if author.hostname not in {"youtube.com", "www.youtube.com"} or author.scheme != "https":
+                continue
+            if re.fullmatch(r"/channel/UC[\w-]{22}/?", author.path, flags=re.ASCII):
+                channel_id = author.path.strip("/").split("/")[-1]
+            elif not re.fullmatch(r"UC[\w-]{22}", channel_id, flags=re.ASCII) and author.path.startswith("/@"):
+                # The public channel page advertises its Atom feed.
+                page = requests.get("https://www.youtube.com" + author.path,
+                                    timeout=(5, 12), allow_redirects=False)
+                if page.ok:
+                    html = BeautifulSoup(page.text, "html.parser")
+                    atom = html.select_one('link[type="application/rss+xml"]')
+                    match = re.search(r"[?&]channel_id=(UC[A-Za-z0-9_-]{22})(?:&|$)",
+                                      atom.get("href", "") if atom else "")
+                    if not match:
+                        canonical = html.select_one('link[rel="canonical"]')
+                        match = re.search(r"/channel/(UC[A-Za-z0-9_-]{22})(?:/|$)",
+                                          canonical.get("href", "") if canonical else "")
+                    if match:
+                        channel_id = match.group(1)
+            if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
+                break
+        if not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
+            return results
+        response = requests.get("https://www.youtube.com/feeds/videos.xml",
+                                params={"channel_id": channel_id}, timeout=(5, 12))
+        response.raise_for_status()
+        ns = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+        feed = ElementTree.fromstring(response.content)
+        for entry in feed.findall("a:entry", ns):
+            v = entry.findtext("yt:videoId", namespaces=ns)
+            if v in results and entry.findtext("yt:channelId", namespaces=ns) == channel_id:
+                results[v].update(state="published", privacy="public", evidence="public_channel_feed",
+                                  channelId=channel_id, channelTitle=entry.findtext("a:author/a:name", namespaces=ns)
+                                  or channel_name)
+    except (requests.RequestException, ValueError, TypeError, ElementTree.ParseError):
+        pass  # Missing from a public lookup does not establish a video's privacy.
+    return results
+
+
 def youtube_visibility(video_ids):
     """Check known uploads by ID without changing any video or exposing credentials."""
     ids = list(dict.fromkeys(v for v in video_ids if re.fullmatch(r"[A-Za-z0-9_-]{11}", str(v or ""))))
@@ -488,6 +549,8 @@ def youtube_visibility(video_ids):
             errors = (data.get("error") or {}).get("errors") or [{}]
             code = str(errors[0].get("reason") or "")
             reason = code if re.fullmatch(r"[A-Za-z_]{1,60}", code) else "api_error"
+            if response.status_code == 403 and reason in {"insufficientPermissions", "forbidden"}:
+                return _public_youtube_status(ids, reason)
             return {v: {"state": "lookup_failed", "http": response.status_code, "reason": reason} for v in ids}
         found = {entry["id"]: _youtube_resource(entry) for entry in data["items"] if entry.get("id") in ids}
         return {v: found.get(v, {"state": "not_returned"}) for v in ids}

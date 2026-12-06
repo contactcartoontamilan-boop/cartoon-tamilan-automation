@@ -19,7 +19,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ct_v14_social_publish import CONFIRMATION, run
-from ct_episode_discovery import canonical_story, next_feed_episode, next_ongoing_episode
+from ct_episode_discovery import NoReadyEpisode, canonical_story, next_feed_episode, next_ongoing_episode
 from ct_v14_video_publish import ENABLE_FLAGS, SOURCE_PLATFORMS, VideoPreparationError, run as run_video
 from v12_story_reader import owned_story_url
 
@@ -235,6 +235,30 @@ def _assign_verified(schedule, db, rows, hold, resume, when):
         return True
 
 
+def _partially_ready_video(jobs, states, platforms, hold):
+    """Find the earliest reserved episode that can progress on at least one channel."""
+    by_stream = {}
+    for job in jobs:
+        if job["platform"] in platforms and states.get(job["id"]) != "published":
+            channel = (job["series_key"], job["platform"])
+            by_stream[channel] = min(job["episode_number"], by_stream.get(channel, job["episode_number"]))
+    def ready(bundle):
+        return any(job["episode_number"] <= by_stream.get((job["series_key"], job["platform"]), job["episode_number"])
+                   for job in bundle if job["platform"] in platforms)
+    if hold and ready(hold):
+        return hold, set()
+    held = {}
+    for job in jobs:
+        if job.get("held_for_series"):
+            held.setdefault(job["bundle"], []).append(job)
+    for bundle in sorted(held.values(), key=lambda rows: (rows[0]["episode_number"], rows[0]["scheduled_at"])):
+        if {j["platform"] for j in bundle} == set(platforms) and ready(bundle):
+            return bundle, set()
+    unavailable = {s for s, _ in by_stream if all((s, p) in by_stream for p in platforms)}
+    unavailable.update(rows[0]["series_key"] for rows in held.values())
+    return [], unavailable
+
+
 def _plan(kind, outdir, schedule_path, db, now):
     with _lock(schedule_path, kind) as acquired:
         if not acquired:
@@ -287,7 +311,22 @@ def _plan(kind, outdir, schedule_path, db, now):
                 story, cycle = saved
             else:
                 if kind == "video":
-                    story = next_ongoing_episode(_episode_history(jobs), deferred_series=deferred)
+                    history = _episode_history(jobs)
+                    try:
+                        story = next_ongoing_episode(history, deferred_series=deferred)
+                    except NoReadyEpisode:
+                        if not deferred:
+                            raise
+                        batch, unavailable = _partially_ready_video(video_jobs, states, platforms, hold)
+                        if batch:
+                            if batch == hold:
+                                return {"status": "scheduled_due_video_slots"}
+                            changed = _assign_verified(schedule_path, db, [], hold, batch, when)
+                            return {"status": "scheduled" if changed else "delivery_started",
+                                    "slot": when.isoformat(), "reused_bundle": batch[0]["bundle"]}
+                        if unavailable == deferred:
+                            raise
+                        story = next_ongoing_episode(history, deferred_series=unavailable)
                     cycle = 0
                 else:
                     story, cycle = _feed_story(jobs, reserved)
@@ -507,9 +546,18 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
     by_id = {j["id"]: j for j in _jobs(schedule) if j.get("program")}
     rows, counts, issues, facebook_backlog = {}, {}, {}, {}
     video_deliveries = []
+    preparation = []
     slots = {f"{hour:02}:00": [] for hour in VIDEO_HOURS}
     if state.is_file():
         with closing(sqlite3.connect(state.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='preparation'").fetchone():
+                for slot, stamp, message in db.execute(
+                        "SELECT slot,attempted_at,message FROM preparation WHERE slot LIKE 'batches/video/%' "
+                        "ORDER BY attempted_at DESC LIMIT 3"):
+                    known = ("No ongoing series", "No space left", "not enough free disk", "No episode artwork",
+                             "audio", "narration", "FFmpeg", "timed out", "Missing unique verified asset")
+                    cause = next((term for term in known if term.lower() in str(message or "").lower()), None)
+                    preparation.append({"slot": slot, "at": stamp, "error": cause or ("other" if message else None)})
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='video_slots'").fetchone():
                 for slot, platform, key in db.execute(
                         "SELECT slot,platform,job_id FROM video_slots WHERE slot LIKE ? ORDER BY slot,platform",
@@ -586,7 +634,7 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
     return {"date_ist": today.isoformat(), "daily_video_slots_ist": [f"{h:02}:00" for h in VIDEO_HOURS],
             "next_video_slot_ist": upcoming.isoformat(), "prepared_episode": prepared, "latest_by_platform": rows,
             "daily_counts": counts, "recent_issues": issues, "facebook_reel_backlog": facebook_backlog,
-            "today_video_slots_ist": slots, "today_confirmed_videos": video_deliveries}
+            "video_preparation": preparation, "today_video_slots_ist": slots, "today_confirmed_videos": video_deliveries}
 
 
 def main() -> int:

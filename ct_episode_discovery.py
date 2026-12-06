@@ -263,6 +263,10 @@ def next_feed_episode(usage, reserved_url=None, session=None):
     raise ValueError("No verified website chapter available for the hourly feed")
 
 
+class NoReadyEpisode(ValueError):
+    """No verified next chapter in the selected series."""
+
+
 def next_ongoing_episode(history, session=None, *, deferred_series=()):
     """Pick one site's next consecutive chapter, rotating through ongoing series.
 
@@ -285,4 +289,4 @@ def next_ongoing_episode(history, session=None, *, deferred_series=()):
                 return _read_episode(novel, number, url, http)
         except (requests.RequestException, ValueError):
             continue
-    raise ValueError("No ongoing series has an unambiguous next episode ready for delivery")
+    raise NoReadyEpisode("No ongoing series has an unambiguous next episode ready for delivery")

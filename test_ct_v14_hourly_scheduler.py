@@ -431,3 +431,39 @@ class ChapterAndReceiptTests(unittest.TestCase):
             result = video._public_youtube_status([first, last], "insufficientPermissions")
         self.assertEqual(result[first]["state"], "link_accessible")
         self.assertEqual(result[last]["state"], "published")
+
+    def test_facebook_resumes_one_saved_upload_without_sending_video_bytes_again(self):
+        from contextlib import closing
+        from ct_v14_meta_reconcile import _queue_saved_finish
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger, state = root/"video.sqlite", root/"schedule.sqlite"
+        rid, url = "123456789", episode("a", 1)["link"]
+        job = {"id":"job-a1", "platform":"facebook_reel", "story_url":url}
+        item = dict(id="draft", platform="facebook_reel", story_title="தொடர்", story_url=url,
+                    video_sha256="digest", caption="caption")
+        with closing(video._connect(ledger)) as journal:
+            journal.execute("INSERT INTO deliveries(platform,draft_id,story_url,status,remote_id,attempted_at) "
+                            "VALUES (?,?,?,'uncertain',?,'now')", ("facebook_reel", item["id"], url, rid))
+            journal.commit()
+        row = {"remote_id":rid,"status":"uncertain"}
+        phases = {"http":400,"code":100,"subcode":1363143,
+                  "uploading_phase":"complete","processing_phase":"not_started","publishing_phase":"not_started"}
+        with closing(scheduler.init_state(state)) as db:
+            db.execute("INSERT INTO jobs VALUES (?,'needs_reconciliation','now','{}')", (job["id"],))
+            db.commit()
+            self.assertFalse(_queue_saved_finish(db, job, item, ledger, row, {rid:{}}, phases))
+            self.assertTrue(_queue_saved_finish(db, job, item, ledger, row, {}, phases))
+            self.assertFalse(_queue_saved_finish(db, job, item, ledger, row, {}, phases))
+        provider = {key: {"status": phases[key]} for key in ("uploading_phase","processing_phase","publishing_phase")}
+        args = dict(outdir=root, platform="facebook_reel", story_url=url, live=True, journal=ledger,
+                    expected_digest="digest",episode_once=True)
+        with patch.object(video,"_load_video",return_value=item), patch.object(video,"_require_live"), \
+             patch.object(video,"_facebook_upload_phases",return_value=provider), \
+             patch.object(video,"_finish_facebook_reel",return_value={"id":rid,"processing":True}) as finish, \
+             patch.object(video,"_publish_facebook_reel") as upload, patch.object(video,"_facebook_reel_status",return_value="published"):
+            self.assertFalse(video.run(**args)["published"])
+            self.assertTrue(video.run(**args)["published"])
+            self.assertTrue(video.run(**args)["published"])
+            self.assertEqual(finish.call_args.args[0],rid)
+            finish.assert_called_once()
+            upload.assert_not_called()

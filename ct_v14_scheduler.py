@@ -202,7 +202,8 @@ def _video_assignment(jobs, states, platforms, local, now):
     current = next((t for t in times if t == local and t not in occupied), None)
     when = current or next(t for t in times if t > local and t not in legacy)
     stalled = {j["series_key"] for j in jobs if j["platform"] in platforms and
-               states.get(j["id"]) in {"blocked", "needs_reconciliation", "waiting_previous_episode", "retry_shortened"}}
+               states.get(j["id"]) in {"blocked", "needs_reconciliation", "waiting_previous_episode",
+                                       "retry_shortened", "finish_pending"}}
     existing = [j for j in active if _video_due(j) == when]
     if existing and (when <= now or any(j["series_key"] not in stalled or j["id"] in states for j in existing)):
         return None
@@ -434,7 +435,7 @@ def _deliver_due(outdir, schedule_path, db, now):
                     db.commit()
                     results.append({"id": job["id"], "status": "waiting_previous_episode", **detail})
                 continue
-            if row and row[0] not in {"waiting_previous_episode", "retry_shortened"}:
+            if row and row[0] not in {"waiting_previous_episode", "retry_shortened", "finish_pending"}:
                 # An image may be prepared again within its own hour only if
                 # no request to publish it has been sent.
                 if row[0] == "preparation_failed" and now - due >= timedelta(hours=1):
@@ -571,7 +572,7 @@ def delivery_receipts(schedule, state, outdir="output/v14/image_posts"):
                 job = by_id.get(job_id)
                 day = datetime.fromisoformat(stamp).astimezone(IST).date()
                 if (job and job["platform"] == "facebook_reel" and status in
-                        {"retry_shortened", "waiting_previous_episode", "needs_reconciliation", "blocked"}):
+                        {"retry_shortened", "finish_pending", "waiting_previous_episode", "needs_reconciliation", "blocked"}):
                     pending = facebook_backlog.setdefault(status, [])
                     record = {"episode": job.get("episode_number"), "series": job.get("series_title")}
                     if status == "retry_shortened":

@@ -98,6 +98,7 @@ def _verified_delivery(job, root):
         captions = {item["caption"], item["caption"]+"\n\n"+REEL_DESCRIPTION}
         with closing(sqlite3.connect(video.JOURNAL.resolve().as_uri()+"?mode=ro", uri=True)) as journal:
             captions |= {video._episode_caption(dict(item, caption=text), journal) for text in captions}
+            captions.add(video.facebook_resume_caption(item, journal))
         return item, captions, video.JOURNAL
     item, = image.load_drafts(folder, platform, story)
     if item["id"] != job["source_draft_id"]:
@@ -187,6 +188,35 @@ def _duration_retry(db, job, item, ledger, media, since):
         db.execute("DETACH DATABASE ledger")
 
 
+def _queue_saved_finish(db, job, item, ledger, row, media, phases):
+    """Reopen only the finish step of this Page's already uploaded, unpublished Reel."""
+    rid = str(row["remote_id"] or "")
+    if (not rid.isdigit() or rid in media or row["status"] != "uncertain"
+            or (phases.get("http"), phases.get("code"), phases.get("subcode")) != (400, 100, 1363143)
+            or phases.get("uploading_phase") not in {"complete", "completed"}
+            or phases.get("processing_phase") != "not_started" or phases.get("publishing_phase") != "not_started"):
+        return False
+    with closing(video._connect(ledger)):
+        pass
+    db.execute("ATTACH DATABASE ? AS ledger", (str(ledger),))
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT status FROM jobs WHERE job_id=?", (job["id"],)).fetchone() != ("needs_reconciliation",):
+                return False
+            updated = db.execute(
+                "UPDATE ledger.deliveries SET status='finish_pending' WHERE platform='facebook_reel' "
+                "AND draft_id=? AND story_url=? AND remote_id=? AND status='uncertain' AND finish_retried=0",
+                (item["id"], job["story_url"], rid))
+            if not updated.rowcount:
+                return False
+            db.execute("UPDATE jobs SET status='finish_pending',detail=? WHERE job_id=?",
+                       (json.dumps({"remote_id": rid, "published": False}), job["id"]))
+            return True
+    finally:
+        db.execute("DETACH DATABASE ledger")
+
+
 def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
     now = datetime.now(timezone.utc)
     earliest = {"instagram": now-timedelta(days=2), "facebook_reel": now-timedelta(days=7)}
@@ -230,11 +260,14 @@ def reconcile(root, schedule=SCHEDULE, state=STATE, *, probe_image=False):
                         counts["corrected_cut_queued"] += 1
                         corrections.append((Path(root) / job["bundle"], item))
                     else:
-                        counts["no_published_match"] += 1
                         if platform == "facebook_reel":
                             report.setdefault("master_seconds", round(video._duration(item["video_file"]), 2))
-                            if "latest_unconfirmed" not in report:
-                                report["latest_unconfirmed"] = _facebook_attempt_report(row)
+                            phases = _facebook_attempt_report(row)
+                            report.setdefault("latest_unconfirmed", phases)
+                            if _queue_saved_finish(db, job, item, ledger, row, media, phases):
+                                counts["saved_finish_queued"] += 1
+                                continue
+                        counts["no_published_match"] += 1
                         if (platform == "instagram" and probe_image and "container_check" not in report
                                 and attempted >= datetime.now(timezone.utc)-timedelta(hours=1)):
                             report["container_check"] = _probe(item)

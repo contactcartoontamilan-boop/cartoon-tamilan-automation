@@ -154,6 +154,12 @@ def _provider_error(data: dict) -> str:
             value = error.get(key)
             if value not in (None, ""):
                 parts.append(f"{key}={str(value)[:180]}")
+        blame = error.get("error_data") or {}
+        if isinstance(blame, dict):
+            fields = set(re.findall(r"\b(?:title|description|video_state|video_id|is_ai_generated|upload_phase)\b",
+                                    str(blame.get("blame_field_specs", ""))))
+            if fields:
+                parts.append("fields=" + ",".join(sorted(fields)))
         return "; ".join(parts)
     if isinstance(error, str):
         return error[:300]
@@ -387,23 +393,24 @@ def _upload_facebook_reel(item, source, before_finish):
         )
     if before_finish:
         before_finish(video_id)
-    finished = _meta_response(requests.post(
-        path,
-        data={
-            "upload_phase": "finish", "video_id": video_id,
-            "video_state": "PUBLISHED", "title": item["story_title"][:100],
-            "description": item["caption"], "is_ai_generated": "true",
-            "access_token": token,
-        },
-        timeout=(10, 120),
-    ))
+    return _finish_facebook_reel(video_id, item["caption"], title=item["story_title"][:100])
+
+
+def _finish_facebook_reel(video_id, caption, *, title=None):
+    version = os.getenv("META_GRAPH_VERSION", "v26.0").strip()
+    path = f"https://graph.facebook.com/{version}/{os.environ['META_PAGE_ID']}/video_reels"
+    args = {"upload_phase": "finish", "video_id": video_id, "video_state": "PUBLISHED",
+            "description": caption, "is_ai_generated": "true", "access_token": os.environ["META_PAGE_ACCESS_TOKEN"]}
+    if title:
+        args["title"] = title
+    finished = _meta_response(requests.post(path, data=args, timeout=(10, 120)))
     if finished.get("success") is not True:
         raise RuntimeError("Facebook did not confirm the published Reel")
     # Meta accepted the upload. Encoding and publication continue asynchronously.
     return {"id": video_id, "processing": True}
 
 
-def _facebook_reel_status(video_id):
+def _facebook_upload_phases(video_id):
     if not str(video_id).isdigit():
         raise ValueError("Missing Facebook video ID")
     version = os.getenv("META_GRAPH_VERSION", "v26.0").strip()
@@ -411,7 +418,11 @@ def _facebook_reel_status(video_id):
         f"https://graph.facebook.com/{version}/{video_id}", params={"fields": "status"},
         headers={"Authorization": "Bearer " + os.environ["META_PAGE_ACCESS_TOKEN"]},
         timeout=(10, 30)))
-    state = data.get("status") or {}
+    return data.get("status") or {}
+
+
+def _facebook_reel_status(video_id):
+    state = _facebook_upload_phases(video_id)
     phases = [state.get(k) or {} for k in ("uploading_phase", "processing_phase", "publishing_phase")]
     if state.get("video_status") == "error" or any(p.get("status") in {"failed", "error"} for p in phases):
         return "uncertain"
@@ -629,6 +640,8 @@ def _connect(path: str | Path) -> sqlite3.Connection:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(deliveries)")}
     if "duration_retry" not in columns:
         connection.execute("ALTER TABLE deliveries ADD COLUMN duration_retry INTEGER NOT NULL DEFAULT 0")
+    if "finish_retried" not in columns:
+        connection.execute("ALTER TABLE deliveries ADD COLUMN finish_retried INTEGER NOT NULL DEFAULT 0")
     if "error" not in columns:
         connection.execute("ALTER TABLE deliveries ADD COLUMN error TEXT")
     connection.commit()
@@ -648,6 +661,12 @@ def _episode_caption(item, journal):
         return caption
     link = "https://www.youtube.com/watch?v=" + receipt[0]
     return caption if link in caption else caption.rstrip() + "\n\nமுழு எபிசோடு · YouTube\n" + link
+
+
+def facebook_resume_caption(item, journal):
+    from ct_v14_episode_cards import REEL_DESCRIPTION, readable
+    title = readable(item.get("story_title")) or "Cartoon Tamilan"
+    return _episode_caption(dict(item, caption=title[:120] + "\n\n" + REEL_DESCRIPTION), journal)
 
 
 def _publish(item: dict) -> dict:
@@ -697,7 +716,9 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             prior = next((row[1:] for row in attempts if canonical_story(row[0]) == target), None)
         recover = bool(prior and episode_once and expected_digest and platform == "facebook_reel"
                        and prior[0] == "retry_shortened" and prior[1] is None and prior[3] == item["id"])
-        if prior and not recover:
+        resume = bool(prior and episode_once and expected_digest and platform == "facebook_reel"
+                      and prior[0] == "finish_pending" and str(prior[1] or "").isdigit() and prior[3] == item["id"])
+        if prior and not recover and not resume:
             connection.commit()
             if platform in {"youtube_short", "youtube_full_episode"} and prior[0] == "processing":
                 check = youtube_visibility([prior[1]]).get(prior[1], {"state": "unverified"})
@@ -737,11 +758,18 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             item = dict(item, video_file=str(corrected), caption=item["caption"]+"\n\n"+REEL_DESCRIPTION)
             connection.execute("BEGIN IMMEDIATE")
         item["caption"] = _episode_caption(item, connection)
-        if sender is None:
+        if sender is None and not resume:
             _require_audio(item["video_file"])
         from datetime import datetime, timezone
         stamp = datetime.now(timezone.utc).isoformat()
-        if recover:
+        if resume:
+            claimed = connection.execute(
+                "UPDATE deliveries SET status='processing',finish_retried=1 "
+                "WHERE platform=? AND draft_id=? AND remote_id=? AND status='finish_pending' AND finish_retried=0",
+                (platform,item["id"],prior[1]))
+            if claimed.rowcount != 1:
+                raise ValueError("Saved Reel finish was already claimed")
+        elif recover:
             updated = connection.execute(
                 "UPDATE deliveries SET status='inflight',attempted_at=? "
                 "WHERE platform=? AND draft_id=? AND status='retry_shortened' AND duration_retry=1",
@@ -753,7 +781,7 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
                 "INSERT INTO deliveries(platform,draft_id,story_url,status,remote_id,attempted_at) "
                 "VALUES (?,?,?,'inflight',NULL,?)", (platform,item["id"],story_url,stamp))
         connection.commit()
-        finish_id = None
+        finish_id = prior[1] if resume else None
 
         def save_session(video_id):
             nonlocal finish_id
@@ -764,7 +792,15 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             finish_id = video_id
 
         try:
-            if platform == "facebook_reel" and sender is None:
+            if resume:
+                phases = _facebook_upload_phases(finish_id)
+                if ((phases.get("uploading_phase") or {}).get("status") in {"complete", "completed"}
+                        and (phases.get("processing_phase") or {}).get("status") == "not_started"
+                        and (phases.get("publishing_phase") or {}).get("status") == "not_started"):
+                    result = _finish_facebook_reel(finish_id, facebook_resume_caption(item, connection))
+                else:
+                    result = {"id": finish_id, "processing": True}
+            elif platform == "facebook_reel" and sender is None:
                 result = _publish_facebook_reel(item, before_finish=save_session)
             else:
                 result = (sender or _publish)(item)

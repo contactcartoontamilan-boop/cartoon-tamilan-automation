@@ -1,0 +1,154 @@
+{
+  "sources": [
+    {
+      "name": "Crunchyroll News",
+      "url": "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss",
+      "allowed_hosts": [
+        "www.crunchyroll.com",
+        "crunchyroll.com"
+      ],
+      "category": "anime",
+      "announcements_only": true,
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Anime Limited",
+      "url": "https://blog.alltheanime.com/feed/",
+      "allowed_hosts": [
+        "www.alltheanime.com",
+        "alltheanime.com"
+      ],
+      "category": "anime",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "GKIDS Films",
+      "url": "https://gkids.com/feed/",
+      "allowed_hosts": [
+        "www.gkids.com"
+      ],
+      "category": "animation",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Pixar",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC_IRYSp4auq7hKLvziWVH6w",
+      "youtube_channel_id": "UC_IRYSp4auq7hKLvziWVH6w",
+      "category": "animation",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Walt Disney Animation Studios",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC_976xMxPgzIa290Hqtk-9g",
+      "youtube_channel_id": "UC_976xMxPgzIa290Hqtk-9g",
+      "category": "animation",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Sony Pictures Animation",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCnLuLSV-Oi0ctqjxGgxFlmg",
+      "youtube_channel_id": "UCnLuLSV-Oi0ctqjxGgxFlmg",
+      "category": "animation",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Illumination",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCq7OHvWO6Z3u-LztFdrcU-g",
+      "youtube_channel_id": "UCq7OHvWO6Z3u-LztFdrcU-g",
+      "category": "animation",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Aniplex USA",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCDb0peSmF5rLX7BvuTcJfCw",
+      "youtube_channel_id": "UCDb0peSmF5rLX7BvuTcJfCw",
+      "category": "anime",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "TOHO animation",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC14Yc2Qv92DMuyNRlHvpo2Q",
+      "youtube_channel_id": "UC14Yc2Qv92DMuyNRlHvpo2Q",
+      "category": "anime",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Toei Animation Japan",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCLhgIX2L5ZCaWdlaxR_oTAg",
+      "youtube_channel_id": "UCLhgIX2L5ZCaWdlaxR_oTAg",
+      "category": "anime",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Aardman",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCNtOgTAORZDgXE2U6XJAFYQ",
+      "youtube_channel_id": "UCNtOgTAORZDgXE2U6XJAFYQ",
+      "category": "animation",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Netflix Anime",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCBSs9x2KzSLhyyA9IKyt4YA",
+      "youtube_channel_id": "UCBSs9x2KzSLhyyA9IKyt4YA",
+      "category": "anime",
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Muse Asia",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCGbshtvS9t-8CW11W7TooQg",
+      "youtube_channel_id": "UCGbshtvS9t-8CW11W7TooQg",
+      "category": "anime",
+      "announcements_only": true,
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Made By Bilibili",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCQFyMGc6h30NMCd6HCk0ZPA",
+      "youtube_channel_id": "UCQFyMGc6h30NMCd6HCk0ZPA",
+      "category": "donghua",
+      "announcements_only": true,
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Tencent Video Animation",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCdpiId0eJGnnIvfhpbJIM1w",
+      "youtube_channel_id": "UCdpiId0eJGnnIvfhpbJIM1w",
+      "category": "donghua",
+      "announcements_only": true,
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "YOUKU Animation",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCcYw1UUwxjIMYfvmdQrcyUA",
+      "youtube_channel_id": "UCcYw1UUwxjIMYfvmdQrcyUA",
+      "category": "donghua",
+      "announcements_only": true,
+      "official_source_confirmed": true,
+      "auto_publish": true
+    },
+    {
+      "name": "Green Gold Animation",
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCiBigY9XM-HaOxUc269ympg",
+      "youtube_channel_id": "UCiBigY9XM-HaOxUc269ympg",
+      "category": "animation",
+      "announcements_only": true,
+      "official_source_confirmed": true,
+      "auto_publish": true
+    }
+  ]
+}

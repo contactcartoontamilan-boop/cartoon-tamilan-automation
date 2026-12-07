@@ -58,6 +58,7 @@ def discover_from_html(html, base=BASE, limit=30):
         if not same_domain(url) or url.rstrip("/") == base.rstrip("/"):
             continue
         title = clean(link.get_text(" ", strip=True))
+        card_text = title
         parent = link
         for _ in range(3):
             parent = parent.parent if getattr(parent, "parent", None) else parent
@@ -88,6 +89,10 @@ def discover_from_html(html, base=BASE, limit=30):
         if not title or "view all" in title.lower() or "explore" in title.lower():
             continue
         results[url] = {"title": title, "link": url, "kind": "story", "evidence": "novel_card" if card else "catalogue_status"}
+        # Neighbouring cards can belong to completed series.
+        statuses = set(re.findall(r"\b(ongoing|completed)\b", card_text.lower()))
+        if len(statuses) == 1:
+            results[url]["series_status"] = statuses.pop()
         if len(results) >= limit:
             break
     return list(results.values())
@@ -97,11 +102,30 @@ def discover(base=BASE, limit=20, session=None):
     if not same_domain(base):
         raise ValueError("Website must be CartoonTamilan HTTPS")
     http = session or requests
-    response = http.get(base, timeout=25, headers=HEADERS, allow_redirects=False)
-    response.raise_for_status()
-    if 300 <= response.status_code < 400:
-        raise RuntimeError("Homepage redirected; cannot safely discover novels")
-    return discover_from_html(response.text, base, limit)
+    pages = [base]
+    if urlparse(base).hostname in ("cartoontamilan.in", "www.cartoontamilan.in"):
+        archive = urljoin(base, "/novel/")
+        if archive.rstrip("/") != base.rstrip("/"):
+            pages.append(archive)
+
+    stories = {}
+    for page_url in pages:
+        try:
+            response = http.get(page_url, timeout=25, headers=HEADERS,
+                                allow_redirects=False)
+            response.raise_for_status()
+        except requests.RequestException:
+            if page_url == base:
+                raise
+            continue
+        if 300 <= response.status_code < 400:
+            if page_url == base:
+                raise RuntimeError("Homepage redirected; cannot safely discover novels")
+            continue
+        for item in discover_from_html(response.text, page_url, limit):
+            if item.get("series_status") or item["link"] not in stories:
+                stories[item["link"]] = item
+    return list(stories.values())[:limit]
 
 
 def build(outdir="output/story_discovery", limit=10, base=BASE, session=None, cover_fetcher=None, poster_maker=None):

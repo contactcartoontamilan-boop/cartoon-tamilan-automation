@@ -9,14 +9,14 @@ import tempfile
 from pathlib import Path
 
 
-VOICES = {"ta": "ta", "en": "en-us"}
+VOICES = {"ta": "ta+f3", "en": "en-us", "ja": "ja", "cmn": "cmn", "hi": "hi"}
 
 
 def synthesize(script, destination, lang="ta", rights_confirmed=False, executable=None):
     if not rights_confirmed:
         raise PermissionError("Narration script must be original or licensed")
     if lang not in VOICES:
-        raise ValueError("Supported languages: ta and en")
+        raise ValueError("Unsupported local narration language")
     if not 5 <= len(script.strip()) <= 2500:
         raise ValueError("Narration must contain 5–2500 characters")
     binary = executable or shutil.which("espeak-ng")

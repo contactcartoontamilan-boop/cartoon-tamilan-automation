@@ -1,4 +1,5 @@
 import os
+import re
 import requests
 
 GRAPH_VERSION = os.getenv("META_GRAPH_VERSION", "v26.0")
@@ -10,6 +11,29 @@ class MetaAPIError(RuntimeError):
     pass
 
 
+def provider_diagnostic(message):
+    """Return only public error codes and known categories from provider messages."""
+    text = str(message)
+    detail = {}
+    for field, pattern in (
+            ("http", r"HTTP[ =:]+(\d{3})"),
+            ("code", r"(?:Meta API error |\bcode[=: ]+|\(#)(\d+)"),
+            ("subcode", r"\berror_subcode[=: ]+(\d+)")):
+        match = re.search(pattern, text, re.I)
+        if match:
+            detail[field] = int(match.group(1))
+    terms = ("permission", "expired", "access token", "not ready", "not available",
+             "aspect ratio", "duration", "download", "format", "rate limit", "size",
+             "unsupported", "missing", "invalid parameter", "too many", "timed out",
+             "processing", "upload session", "upload host", "offset", "file_size",
+             "upload_phase", "video_state", "is_ai_generated", "title", "caption",
+             "hashtag", "content-type", "timeout", "copyright")
+    issues = [term for term in terms if term in text.lower()]
+    if issues:
+        detail["categories"] = issues
+    return detail
+
+
 def _check(response):
     try:
         payload = response.json()
@@ -19,7 +43,8 @@ def _check(response):
         err = payload.get("error", {})
         message = err.get("message", response.text[:500])
         code = err.get("code", "unknown")
-        raise MetaAPIError(f"Meta API error {code}: {message}")
+        subcode = err.get("error_subcode", 0)
+        raise MetaAPIError(f"Meta API error {code}: {message} (HTTP {response.status_code}, error_subcode={subcode})")
     return payload
 
 

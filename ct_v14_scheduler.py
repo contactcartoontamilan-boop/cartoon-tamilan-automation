@@ -20,7 +20,8 @@ from zoneinfo import ZoneInfo
 
 from ct_v14_social_publish import CONFIRMATION, run
 from ct_episode_discovery import NoReadyEpisode, canonical_story, next_feed_episode, next_ongoing_episode
-from ct_v14_video_publish import ENABLE_FLAGS, SOURCE_PLATFORMS, VideoPreparationError, run as run_video
+from ct_v14_video_publish import (ENABLE_FLAGS, SOURCE_PLATFORMS, YOUTUBE_INVALID_GRANT,
+                                  YOUTUBE_PLATFORMS, VideoPreparationError, run as run_video)
 from v12_story_reader import owned_story_url
 
 SCHEDULE = Path("data/v14_scheduled_posts.json")
@@ -370,6 +371,8 @@ def _deliver(outdir, job):
     if job["platform"] in VIDEO_PLATFORMS:
         result = run_video(folder, expected_digest=job.get("video_sha256"),
                            episode_once=job.get("program") == "video", **args)
+        if result.get("status") == "preflight_wait":
+            return "preflight_wait", result
         if result.get("status") == "processing" and result.get("remote_id"):
             return "processing", result
         confirmed = result.get("published") is True and result.get("remote_id")
@@ -390,6 +393,18 @@ def _deliver_due(outdir, schedule_path, db, now):
     with _lock(schedule_path, "delivery") as acquired:
         if not acquired:
             return results
+        # Older releases recorded explicitly rejected OAuth exchanges as uncertain uploads.
+        with db:
+            for key, raw in db.execute("SELECT job_id, detail FROM jobs WHERE status='needs_reconciliation' "
+                                       "AND instr(detail,?)>0", (YOUTUBE_INVALID_GRANT,)).fetchall():
+                try:
+                    receipt = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if (isinstance(receipt, dict) and receipt.get("platform") in YOUTUBE_PLATFORMS
+                        and receipt.get("error") == YOUTUBE_INVALID_GRANT
+                        and receipt.get("published") is False and receipt.get("remote_id") is None):
+                    db.execute("UPDATE jobs SET status='preflight_wait' WHERE job_id=?", (key,))
         previous = {r[0]: r[1:] for r in db.execute("SELECT job_id,status,updated_at FROM jobs")}
         jobs = _jobs(schedule_path)
         local = now.astimezone(IST)
@@ -510,6 +525,14 @@ def process_due(outdir: str, schedule_path: Path = SCHEDULE, state_path: Path = 
                     report["intelligence"] = refresh_intelligence()
         except Exception as exc:
             report["intelligence"] = {"status": "refresh_failed", "error_type": type(exc).__name__}
+        from ct_v14_news_publish import deliver_news, enabled as news_enabled
+        if news_enabled():
+            try:
+                with _lock(schedule_path, "news") as acquired:
+                    if acquired:
+                        report["news_deliveries"] = deliver_news(clock())
+            except Exception as exc:
+                report["news_deliveries"] = {"status": "worker_error", "error_type": type(exc).__name__}
         try:
             receipt_changes = _verify_meta_receipts(outdir, schedule_path, state_path, db, clock())
             if receipt_changes:

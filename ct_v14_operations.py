@@ -1,8 +1,4 @@
-"""Hourly refresh of configured anime-news leads and real analytics exports.
-
-News is written to a review queue. This worker never invents sources or turns
-an unverified RSS headline into an automatic public post.
-"""
+"""Refresh official anime and animation feeds, delivery receipts, and analytics exports."""
 from __future__ import annotations
 
 import json
@@ -23,6 +19,7 @@ def channel_report(journal=None):
     """Read deployed switches, news refresh results and actual YouTube visibility."""
     from ct_v14_video_publish import ENABLE_FLAGS, JOURNAL, youtube_visibility
     from ct_v14_open_generative_ai import studio_status
+    from ct_v14_news_publish import delivery_report, enabled
 
     flags = {"facebook": "CT_V14_ENABLE_FACEBOOK", "instagram": "CT_V14_ENABLE_INSTAGRAM",
              "x": "CT_V14_ENABLE_X", **ENABLE_FLAGS}
@@ -46,6 +43,8 @@ def channel_report(journal=None):
             report["news"]["configuration"] = "operator" if config == SOURCES else "project"
         except (OSError, ValueError, TypeError, AttributeError):
             report["news"]["configuration"] = "unreadable"
+    report["news"]["automatic_enabled"] = enabled()
+    report["news"]["delivery"] = delivery_report()
     path = Path(journal or JOURNAL)
     report["youtube"] = []
     if path.is_file():
@@ -61,17 +60,22 @@ def channel_report(journal=None):
     return report
 
 
-def _refresh_news_sources(sources, queue_path=Path("output/v12/news_review_queue.json")):
+def _refresh_news_sources(sources, queue_path=Path("output/v12/news_review_queue.json"), *, now=None):
     from v12_news import discover_news, save_news
+    from ct_v14_news_publish import admit, enabled
 
     previous = json.loads(queue_path.read_text(encoding="utf-8")).get("entries", []) if queue_path.is_file() else []
     entries, checks = {}, []
     successes = 0
-    for source in sources[:10]:
+    admissions = 0
+    automatic = enabled()
+    for source in sources:
         url = source.get("url")
         try:
-            drafts = discover_news([source])
-            checks.append({"source": source.get("name"), "status": "ok", "items": len(drafts)})
+            drafts = discover_news([source], max_per_source=100 if automatic else 5)
+            added = admit(source, drafts, now or datetime.now(timezone.utc)) if automatic else 0
+            admissions += added
+            checks.append({"source": source.get("name"), "status": "ok", "items": len(drafts), "new": added})
             successes += 1
         except Exception as exc:
             checks.append({"source": source.get("name"), "status": "failed", "error": type(exc).__name__})
@@ -82,10 +86,12 @@ def _refresh_news_sources(sources, queue_path=Path("output/v12/news_review_queue
         save_news(list(entries.values()), queue_path)
     status = ("review_queue_refreshed" if successes == len(checks) else
               "partial_refresh" if successes else "refresh_failed")
-    return {"status": status, "items": len(entries), "sources": checks, "publishing": "review_only"}
+    return {"status": status, "items": len(entries), "sources": checks, "new_bulletins": admissions,
+            "publishing": "official_news_autopublish" if automatic else "review_only"}
 
 
 def refresh_intelligence() -> dict:
+    from ct_v14_news_publish import enabled
     now = datetime.now(IST)
     state = {}
     if MARKER.is_file():
@@ -94,12 +100,13 @@ def refresh_intelligence() -> dict:
         except (OSError, json.JSONDecodeError):
             state = {}
     config = SOURCES if SOURCES.is_file() else DEFAULT_SOURCES
-    config_version = [str(config), config.stat().st_mtime_ns] if config.is_file() else None
+    config_version = [str(config), config.stat().st_mtime_ns, enabled()] if config.is_file() else None
     stamp = state.get("refreshed_at")
     if stamp and state.get("news_config") == config_version:
         try:
-            if now - datetime.fromisoformat(stamp) < timedelta(hours=1):
-                return {"status": "already_refreshed_this_hour",
+            interval = timedelta(minutes=10) if enabled() else timedelta(hours=1)
+            if now - datetime.fromisoformat(stamp) < interval:
+                return {"status": "already_refreshed_this_interval" if enabled() else "already_refreshed_this_hour",
                         "news": state.get("news", {}),
                         "analytics": state.get("analytics", {})}
         except ValueError:
@@ -113,7 +120,7 @@ def refresh_intelligence() -> dict:
             if not isinstance(sources, list):
                 raise ValueError("anime news config must contain a sources list")
             if sources:
-                news_result = _refresh_news_sources(sources)
+                news_result = _refresh_news_sources(sources, now=now)
             else:
                 news_result = {"status": "no_sources_configured", "items": 0}
     except Exception as exc:

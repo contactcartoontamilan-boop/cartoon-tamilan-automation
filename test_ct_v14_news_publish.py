@@ -1,0 +1,158 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import ct_v14_news_publish as news
+import ct_v14_video_publish as video
+from ct_v14_news_media import bulletin_text, render_bulletin
+from ct_v14_youtube_reconnect import KEYS, replace_credentials
+from ct_v14_oracle_setup import MARKER, configure_flags
+from v12_news import discover_news
+
+
+class OfficialNewsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / "news.sqlite3"
+        self.now = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
+        self.source = dict(name="Animation Studio", url="https://studio.example/rss", official_source_confirmed=True,
+                           category="animation", auto_publish=True)
+        self.item = dict(source_link="https://studio.example/trailer", source=self.source["name"],
+                         headline="Winter trailer arrives", source_feed=self.source["url"], studio_video=False,
+                         published_at=self.now.isoformat(), category="animation", news_autopublish=True)
+        self.gates = {"CT_V14_NEWS_AUTOPUBLISH": "true", "CT_V14_LIVE_PUBLISH": "YES_I_APPROVE_V14",
+                      "DRY_RUN": "false", **{video.ENABLE_FLAGS[p]: "true" for p in news.PLATFORMS}}
+
+    def discover(self, source, xml):
+        session = Mock()
+        session.get.return_value = Mock(status_code=200, content=xml.encode())
+        return discover_news([source], session)
+
+    def test_trust_timestamp_and_canonical_dedup(self):
+        feed = ('<rss version="2.0"><channel><item><title>Studio announces trailer</title>'
+                '<link>https://studio.example/trailer?utm_source=fan&amp;lang=en#latest</link>'
+                '<pubDate>Mon, 07 Dec 2026 08:00:00 GMT</pubDate></item>'
+                '<item><title>Rumour</title><link>https://studio.example/rumour</link>'
+                '<pubDate>Mon, 07 Dec 2026 08:00:00 GMT</pubDate></item>'
+                '<item><title>Undated</title><link>https://studio.example/archive</link></item>'
+                '<item><title>Unrelated host</title><link>https://other.example/news</link></item>'
+                '</channel></rss>')
+        rows = self.discover(self.source, feed)
+        self.assertEqual([row["news_autopublish"] for row in rows], [True, False, False])
+        self.assertEqual(rows[0]["source_link"], "https://studio.example/trailer?lang=en")
+        self.assertEqual(news.admit(self.source, rows, self.now, self.db), 1)
+        self.assertEqual(news.admit(self.source, rows, self.now, self.db), 0)
+        self.assertFalse(self.discover(dict(self.source, auto_publish=False), feed)[0]["news_autopublish"])
+        self.assertTrue(all(c == {"pending": 1} for c in news.delivery_report(self.db)["counts"].values()))
+        self.assertEqual(set(news.delivery_report(self.db)["counts"]), set(news.PLATFORMS))
+
+    def test_official_channel_identity_and_entry_link(self):
+        channel = "UC" + "q"*22
+        source = dict(self.source, youtube_channel_id=channel,
+                      url="https://www.youtube.com/feeds/videos.xml?channel_id=" + channel)
+        feed = (f'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015">'
+                f'<yt:channelId>{channel}</yt:channelId><entry><yt:channelId>{channel}</yt:channelId>'
+                '<yt:videoId>Abc123Def45</yt:videoId><link href="https://www.youtube.com/shorts/Abc123Def45"/>'
+                '<published>2026-12-07T08:00:00Z</published><title>Animation teaser</title></entry></feed>')
+        valid = self.discover(source, feed)
+        self.assertTrue(valid[0]["news_autopublish"])
+        self.assertEqual(valid[0]["source_link"], "https://www.youtube.com/watch?v=Abc123Def45")
+        self.assertEqual(self.discover(source, feed.replace("/shorts/Abc", "/shorts/Xbc")), [])
+        with self.assertRaises(ValueError):
+            self.discover(source, feed.replace(channel, "UC" + "j"*22, 1))
+
+    def test_initial_freshness_and_recovery_after_source_outage(self):
+        old = dict(self.item, published_at=(self.now-timedelta(days=2)).isoformat())
+        future = dict(self.item, published_at=(self.now+timedelta(hours=1)).isoformat())
+        self.assertEqual(news.admit(self.source, [old, future], self.now, self.db), 0)
+        self.assertEqual(news.admit(self.source, [future], self.now+timedelta(days=3), self.db), 1)
+
+    def test_donghua_news_matches_studio_announcement_in_chinese(self):
+        source = dict(self.source, category="donghua", announcements_only=True)
+        feed = ('<rss version="2.0"><channel><item><title>新片定档！正式预告</title>'
+                '<link>https://studio.example/film</link><pubDate>Mon, 07 Dec 2026 08:00:00 GMT</pubDate>'
+                '</item></channel></rss>')
+        row, = self.discover(source, feed)
+        self.assertTrue(row["news_autopublish"])
+        beat, label, caption = bulletin_text(row)
+        self.assertEqual((beat, label), ("டோங்ஹுவா", "டிரெய்லர்"))
+        self.assertIn("#DonghuaNews", caption)
+
+    def test_channel_failure_and_processing_restart_do_not_duplicate_publications(self):
+        news.admit(self.source, [self.item], self.now, self.db)
+        def send(row, media, journal):
+            if row["platform"] == "youtube_short":
+                return {"status":"preflight_wait", "error":video.YOUTUBE_INVALID_GRANT}
+            if row["platform"] == "facebook_reel":
+                return {"status":"processing", "remote_id":"43"}
+            return {"published":True,"remote_id":"42"}
+        with patch.dict(os.environ, self.gates), patch.object(news, "_publish_one", side_effect=send) as publish:
+            result = news.deliver_news(self.now, database=self.db)
+            self.assertEqual(result, {"instagram_reel":"published","facebook_reel":"processing","youtube_short":"preflight_wait"})
+            self.assertEqual(news.deliver_news(self.now+timedelta(minutes=1), database=self.db), {})
+            publish.side_effect = lambda row, *args: {"published": True, "remote_id": "43"}
+            self.assertEqual(news.deliver_news(self.now+timedelta(minutes=2), database=self.db), {"facebook_reel":"published"})
+            self.assertEqual(news.deliver_news(self.now+timedelta(minutes=15), database=self.db), {"youtube_short":"published"})
+        self.assertEqual(len(news.delivery_report(self.db)["latest_published"]), 3)
+        self.assertEqual(publish.call_count, 5)
+
+    def test_only_proven_pre_upload_failure_is_retried(self):
+        item = {"platform":"youtube_short","story_url":self.item["source_link"],"id":"bulletin","caption":"Test"}
+        path = self.root/"delivery.sqlite3"
+        args = dict(confirm=video.CONFIRMATION,journal=path)
+        sender = Mock(side_effect=[video.YouTubeGrantError(video.YOUTUBE_INVALID_GRANT), {"id":"Abc123Def45"}])
+        with patch.object(video, "_require_live"):
+            self.assertEqual(video.publish_verified_video(item, sender=sender, **args)["status"], "preflight_wait")
+            self.assertTrue(video.publish_verified_video(item, sender=sender, **args)["published"])
+            self.assertTrue(video.publish_verified_video(item, sender=sender, **args)["published"])
+            self.assertEqual(sender.call_count, 2)
+            unknown = Mock(side_effect=RuntimeError("Upload acknowledgement missing"))
+            other = dict(item, id="unknown")
+            self.assertEqual(video.publish_verified_video(other, sender=unknown, **args)["status"], "needs_reconciliation")
+            self.assertEqual(video.publish_verified_video(other, sender=unknown, **args)["status"], "already_attempted")
+            unknown.assert_called_once()
+
+    def test_refresh_scope_and_secret_file_update(self):
+        old = self.root/".env"
+        old.write_text("KEEP=yes\nYOUTUBE_CLIENT_ID=stale\nexport YOUTUBE_CLIENT_ID=stale\n")
+        values = dict.fromkeys(KEYS, "fixture")
+        with patch("ct_v14_youtube_reconnect.refresh_youtube_credentials", return_value={"scope":"openid"}):
+            with self.assertRaises(ValueError):
+                replace_credentials(old, values)
+        self.assertIn("stale", old.read_text())
+        with patch("ct_v14_youtube_reconnect.refresh_youtube_credentials",
+                   return_value={"scope":"https://www.googleapis.com/auth/youtube.upload"}):
+            replace_credentials(old, values)
+        self.assertEqual(old.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(old.read_text().count("YOUTUBE_CLIENT_ID="), 1)
+        self.assertIn("KEEP=yes", old.read_text())
+        self.assertNotIn("stale", old.read_text())
+
+    def test_enable_existing_deployment_preserving_operator_switches(self):
+        path = self.root/".env"
+        path.write_text(MARKER + "\nDRY_RUN=true\n")
+        configure_flags(path)
+        self.assertEqual(path.read_text(), MARKER + "\nDRY_RUN=true\nCT_V14_NEWS_AUTOPUBLISH=true\n")
+        disabled = path.read_text().replace("AUTOPUBLISH=true","AUTOPUBLISH=false")
+        path.write_text(disabled)
+        configure_flags(path)
+        self.assertEqual(path.read_text(), disabled)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("espeak-ng"), "Requires Oracle media tools")
+    def test_original_bulletin_has_vertical_video_and_actual_aac(self):
+        movie = render_bulletin(self.item, self.root)
+        streams = json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams",
+                                                       "-of","json",str(movie)]))["streams"]
+        self.assertEqual((streams[0]["codec_name"], streams[0]["width"], streams[0]["height"]), ("h264",720,1280))
+        self.assertEqual(streams[1]["codec_name"], "aac")
+        self.assertGreater(float(streams[1]["duration"]), 5)
+        self.assertEqual(render_bulletin(self.item, self.root), movie)

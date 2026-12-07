@@ -79,21 +79,51 @@ minute cron entry for this checkout. Subsequent deployments respect operator
 edits. YouTube requires YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET and
 YOUTUBE_REFRESH_TOKEN with the upload scope.
 
-## Anime news and analytics
+When Google returns `invalid_grant`, authorize the Cartoon Tamilan channel again.
+For a web OAuth client, register `https://developers.google.com/oauthplayground`
+as an authorized redirect URI in Google Cloud. In Google's OAuth Playground
+settings choose **Use your own OAuth credentials**, **Offline** and **Consent Screen**.
+Authorize `https://www.googleapis.com/auth/youtube.upload` and
+`https://www.googleapis.com/auth/youtube.readonly`, choose the correct channel,
+then exchange the authorization code for tokens. Rotate any client secret that
+was shared. In the **Oracle Ubuntu terminal**, run:
 
-The hourly worker refreshes the RSS collector and analytics report. Configure
-curated feeds in data/anime_news_sources.json. A source entry looks like:
-
-```json
-{"name":"Official studio news","url":"https://official.example/rss","official_source_confirmed":true,"allowed_hosts":["official.example"]}
+```bash
+cd ~/cartoon-tamilan-v14-social-test && .venv/bin/python ct_v14_youtube_reconnect.py
 ```
 
-Only add domains you have verified as official. Headlines are written to
-output/v12/news_review_queue.json for fact and rights review; news is not
-auto-published. Add a genuine analytics export at data/analytics_daily.csv
-with date,pageviews,source,story_url columns. The worker writes
-output/growth_report.json; without the CSV it reports analytics_csv_missing.
-This is CSV analytics integration, not a live analytics API connection.
+The prompts hide input. The command verifies the new refresh grant with Google
+before it replaces the three YouTube settings in the project's private environment.
+The next worker reads those settings. An explicit OAuth rejection before upload
+can retry. A delivery with an uncertain upload result keeps its original journal entry.
+
+## Anime news and analytics
+
+In addition to the hourly feed and the three episode slots, Oracle checks the
+official news feeds every 10 minutes. Verified, dated items are turned into
+original, narrated 9:16 bulletins with the source name, headline, date and
+source link in the caption. The three independent destinations are Instagram
+Reels, Facebook Reels and YouTube Shorts. A blocked channel keeps its own queue.
+
+The project feed list is in `config/anime_news_feeds.json`. A local
+`data/anime_news_sources.json` takes precedence. Confirm the official host,
+or the official channel ID for YouTube Atom, before enabling a source.
+
+```json
+{"name":"Studio press office","url":"https://studio.example/rss","category":"animation","official_source_confirmed":true,"auto_publish":true}
+```
+
+A new feed starts with the previous 24 hours. The worker remembers its start
+date and deduplicates by canonical source URL across polls and restarts.
+For distributors that regularly upload catalogue clips, set `announcements_only`
+to admit announcements, trailers, dates, premieres and similar releases.
+Undated entries and possible rumours can be inspected in
+`output/v12/news_review_queue.json`. Set `CT_V14_NEWS_AUTOPUBLISH=false` to
+pause news delivery. The `--receipts` report includes source availability,
+per-platform backlog and the latest confirmed news IDs under `channels.news`.
+
+To refresh analytics, supply `data/analytics_daily.csv` with
+`date,pageviews,source,story_url` columns. Results go to `output/growth_report.json`.
 
 ## Worker
 

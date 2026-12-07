@@ -26,14 +26,15 @@ MARKER = "# V14 hourly feeds and daily episodes configured"
 
 def configure_flags(path):
     original = path.read_text(encoding="utf-8")
-    if MARKER in original.splitlines():
-        return  # Preserve later operator changes on subsequent deployments.
-    updated = []
-    for line in original.splitlines():
-        assignment = re.match(r"^\s*(?:export\s+)?(\w+)=", line)
-        if not assignment or assignment[1] not in FLAGS:
-            updated.append(line)
-    updated.extend([MARKER, *(f"{name}={value}" for name, value in FLAGS.items())])
+    updated = original.splitlines()
+    if MARKER not in updated:
+        updated = [line for line in updated if not (
+            (assignment := re.match(r"^\s*(?:export\s+)?(\w+)=", line)) and assignment[1] in FLAGS)]
+        updated.extend([MARKER, *(f"{name}={value}" for name, value in FLAGS.items())])
+    if not any(re.match(r"^\s*(?:export\s+)?CT_V14_NEWS_AUTOPUBLISH=", line) for line in updated):
+        updated.append("CT_V14_NEWS_AUTOPUBLISH=true")
+    if updated == original.splitlines():
+        return
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as file:
         file.write("\n".join(updated) + "\n")
         file.flush()
@@ -43,6 +44,11 @@ def configure_flags(path):
 
 def install(root):
     configure_flags(root / ".env")
+    # The original deployment workflow also calls this installer when a release is rolled forward.
+    if not Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc").is_file():
+        subprocess.run(["sudo", "-n", "apt-get", "update", "-qq"], check=True)
+        subprocess.run(["sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends",
+                        "fonts-noto-cjk", "fonts-noto-core"], check=True)
     (root / "logs").mkdir(exist_ok=True)
     current = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
     if current.returncode and "no crontab" not in current.stderr.lower():

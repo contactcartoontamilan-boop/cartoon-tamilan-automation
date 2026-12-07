@@ -5,14 +5,19 @@ anime poster reuploads; syndicated titles are leads, not verified facts.
 """
 from __future__ import annotations
 
+import calendar
 import json
+import re
+import unicodedata
 from datetime import datetime, timezone
+from html import unescape
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import feedparser
 import requests
+from bs4 import BeautifulSoup
 
 
 def check_source(source):
@@ -37,12 +42,28 @@ def check_source(source):
     return url
 
 
+def _dated_entry(entry):
+    stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+    if stamp:
+        try:
+            return datetime.fromtimestamp(calendar.timegm(stamp), timezone.utc).isoformat()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def _canonical_link(parts):
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+              if not k.lower().startswith("utm_") and k.lower() not in {"fbclid", "gclid"}]
+    return urlunsplit(("https", parts.hostname.lower().rstrip("."), parts.path or "/", urlencode(params), ""))
+
+
 def discover_news(sources, session=None, max_per_source=5):
-    if not 1 <= max_per_source <= 10:
-        raise ValueError("max_per_source 1–10")
+    if not 1 <= max_per_source <= 100:
+        raise ValueError("max_per_source must be between 1 and 100")
     http = session or requests
     drafts = []
-    for source in sources[:10]:
+    for source in sources:
         url = check_source(source)
         response = http.get(url, timeout=15, allow_redirects=False)
         response.raise_for_status()
@@ -54,6 +75,11 @@ def discover_news(sources, session=None, max_per_source=5):
         feed = feedparser.parse(raw)
         if not feed.version and not feed.entries:
             raise ValueError("Source did not return an RSS or Atom feed")
+        channel = source.get("youtube_channel_id")
+        if channel and (not re.fullmatch(r"UC[\w-]{22}", channel, flags=re.ASCII)
+                        or url != "https://www.youtube.com/feeds/videos.xml?channel_id=" + channel
+                        or feed.feed.get("yt_channelid") != channel):
+            raise ValueError("Studio feed owner differs from the configured channel")
         for entry in feed.entries[:max_per_source]:
             link = str(entry.get("link") or "").strip()
             parsed = urlsplit(link)
@@ -66,13 +92,36 @@ def discover_news(sources, session=None, max_per_source=5):
                     or parsed.hostname.lower().rstrip(".") not in allowed_hosts
                     or parsed.username or parsed.password or parsed.port not in (None, 443)):
                 continue
-            title = str(entry.get("title") or "").strip()[:180]
+            link = _canonical_link(parsed)
+            if channel:
+                video_id = entry.get("yt_videoid", "")
+                if (entry.get("yt_channelid") != channel or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id)
+                        or link not in ("https://www.youtube.com/watch?v=" + video_id,
+                                        "https://www.youtube.com/shorts/" + video_id)):
+                    continue
+                link = "https://www.youtube.com/watch?v=" + video_id
+            title = unescape(str(entry.get("title") or ""))
+            if re.search(r"</?[A-Za-z][^>]*>", title):
+                title = BeautifulSoup(title, "html.parser").get_text(" ", strip=True)
+            title = " ".join(unicodedata.normalize("NFC", "".join(
+                c for c in title if c.isspace() or unicodedata.category(c) not in {"Cc", "Cf"})).split())[:220]
             if not title:
                 continue
+            published = _dated_entry(entry)
+            eligible = (source.get("auto_publish") is True and published is not None
+                        and (parsed.hostname not in {"www.youtube.com", "youtube.com"} or bool(channel))
+                        and not re.search(r"\b(?:rumou?rs?|leaks?|leaked|unconfirmed|speculation)\b", title, re.I)
+                        and (not source.get("announcements_only") or re.search(
+                            r"\b(?:announc\w*|reveal\w*|premier\w*|launch\w*|releas\w*|trailers?|teasers?|"
+                            r"dubs?|cast|debut\w*|unveil\w*|confirm\w*|dates?|stream\w*|previews?)\b"
+                            r"|预告|預告|定档|定檔|首播|开播|開播|先导|先導|上映|公開|予告|特報", title, re.I)))
             drafts.append({
                 "source": source.get("name", parsed.hostname),
                 "source_feed": url, "headline": title, "source_link": link,
                 "published_at_raw": str(entry.get("published") or ""),
+                "published_at": published, "news_autopublish": bool(eligible),
+                "category": source.get("category", "animation"),
+                "studio_video": bool(channel),
                 "editorial_status": "source_verification_required",
                 "image_rights_confirmed": False,
                 "must_verify_facts": True,

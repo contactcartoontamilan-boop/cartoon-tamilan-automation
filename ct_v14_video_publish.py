@@ -24,6 +24,14 @@ from v12_story_reader import owned_story_url
 
 CONFIRMATION = "PUBLISH_REVIEWED_POSTS"
 JOURNAL = Path("data/ct_v14_video_publish_journal.sqlite3")
+YOUTUBE_PLATFORMS = {"youtube_short", "youtube_full_episode"}
+YOUTUBE_INVALID_GRANT = "YouTube OAuth refresh failed: HTTP 400 (invalid_grant)"
+
+
+class YouTubeGrantError(RuntimeError):
+    """Google rejected the refresh grant before an upload session existed."""
+
+
 SOURCE_PLATFORMS = {
     "instagram_reel": "instagram_reels",
     "instagram_story": "instagram_stories",
@@ -435,16 +443,16 @@ def _facebook_reel_status(video_id):
     return "processing"
 
 
-def _youtube_access_token() -> str:
+def refresh_youtube_credentials(credentials) -> dict:
     response = requests.post(
         "https://oauth2.googleapis.com/token",
         data={
-            "client_id": os.environ["YOUTUBE_CLIENT_ID"],
-            "client_secret": os.environ["YOUTUBE_CLIENT_SECRET"],
-            "refresh_token": os.environ["YOUTUBE_REFRESH_TOKEN"],
+            "client_id": credentials["YOUTUBE_CLIENT_ID"],
+            "client_secret": credentials["YOUTUBE_CLIENT_SECRET"],
+            "refresh_token": credentials["YOUTUBE_REFRESH_TOKEN"],
             "grant_type": "refresh_token",
         },
-        timeout=(10, 45),
+        timeout=(10, 45), allow_redirects=False,
     )
     try:
         data = response.json()
@@ -454,8 +462,14 @@ def _youtube_access_token() -> str:
     if not response.ok or not token:
         reason = data.get("error") if isinstance(data, dict) else None
         reason = reason if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,60}", reason) else "unknown"
+        if response.status_code == 400 and reason == "invalid_grant":
+            raise YouTubeGrantError(YOUTUBE_INVALID_GRANT)
         raise RuntimeError(f"YouTube OAuth refresh failed: HTTP {response.status_code} ({reason})")
-    return str(token)
+    return data
+
+
+def _youtube_access_token() -> str:
+    return str(refresh_youtube_credentials(os.environ)["access_token"])
 
 
 def _youtube_resource(item):
@@ -581,7 +595,7 @@ def _publish_youtube_video(item: dict, *, is_short: bool) -> dict:
         "snippet": {
             "title": item.get("youtube_title", item["story_title"])[:100],
             "description": item["caption"][:5000],
-            "tags": (["CartoonTamilan", "TamilStories", "Shorts"] if is_short else
+            "tags": item.get("youtube_tags") or (["CartoonTamilan", "TamilStories", "Shorts"] if is_short else
                      ["CartoonTamilan", "TamilStories", "TamilAnime", "FullEpisode"]),
             "categoryId": "24",
             "defaultLanguage": "ta",
@@ -699,6 +713,14 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
     if not live:
         return {"status": "dry_run_only", "published": False,
                 "platform": platform, "story_url": story_url}
+    return publish_verified_video(item, confirm=confirm, journal=journal, sender=sender,
+                                  outdir=outdir, episode_once=episode_once, expected_digest=expected_digest)
+
+
+def publish_verified_video(item, *, confirm, journal, sender=None, outdir=None,
+                           episode_once=False, expected_digest=None):
+    """Send a prepared item using the platform adapter and its durable delivery journal."""
+    platform, story_url = item["platform"], item["story_url"]
     _require_live(item, confirm)
     connection = _connect(journal)
     try:
@@ -718,7 +740,10 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
                        and prior[0] == "retry_shortened" and prior[1] is None and prior[3] == item["id"])
         resume = bool(prior and episode_once and expected_digest and platform == "facebook_reel"
                       and prior[0] == "finish_pending" and str(prior[1] or "").isdigit() and prior[3] == item["id"])
-        if prior and not recover and not resume:
+        auth_retry = (prior and platform in YOUTUBE_PLATFORMS and prior[3] == item["id"]
+                      and prior[1] is None and prior[2] == YOUTUBE_INVALID_GRANT
+                      and prior[0] in {"uncertain", "preflight_wait"})
+        if prior and not recover and not resume and not auth_retry:
             connection.commit()
             if platform in {"youtube_short", "youtube_full_episode"} and prior[0] == "processing":
                 check = youtube_visibility([prior[1]]).get(prior[1], {"state": "unverified"})
@@ -769,6 +794,10 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
                 (platform,item["id"],prior[1]))
             if claimed.rowcount != 1:
                 raise ValueError("Saved Reel finish was already claimed")
+        elif auth_retry:
+            connection.execute("UPDATE deliveries SET status='inflight',attempted_at=?,error=NULL "
+                               "WHERE platform=? AND draft_id=? AND remote_id IS NULL",
+                               (stamp, platform, item["id"]))
         elif recover:
             updated = connection.execute(
                 "UPDATE deliveries SET status='inflight',attempted_at=? "
@@ -817,6 +846,13 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
             return {"status": "processing" if state == "processing" else "completed",
                     "published": state == "published", "platform": platform, "remote_id": remote_id,
                     **({"youtube_status": result["youtube_status"]} if "youtube_status" in result else {})}
+        except YouTubeGrantError as exc:
+            connection.execute("UPDATE deliveries SET status='preflight_wait',error=? "
+                               "WHERE platform=? AND draft_id=? AND remote_id IS NULL",
+                               (str(exc), platform, item["id"]))
+            connection.commit()
+            return {"status": "preflight_wait", "stage": "youtube_oauth", "platform": platform,
+                    "published": False, "remote_id": None, "error": str(exc), "retry_safe": True}
         except Exception as exc:
             if finish_id and isinstance(exc, requests.RequestException):
                 # The finish request may have reached Meta. Poll this same ID.

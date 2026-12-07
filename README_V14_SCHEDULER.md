@@ -101,8 +101,11 @@ can retry. A delivery with an uncertain upload result keeps its original journal
 
 In addition to the hourly feed and the three episode slots, Oracle checks the
 official news feeds every 10 minutes. Verified, dated items are turned into
-original, narrated 9:16 bulletins with the source name, headline, date and
-source link in the caption. The three independent destinations are Instagram
+9:16 bulletins. Their opening frame displays the feed entry photo, an image
+from the same article, or the thumbnail of the exact official studio video.
+The caption credits the image and links to the source. An original instrumental
+matches the headline's mood. News with no usable source photo waits for a
+later check. The three independent destinations are Instagram
 Reels, Facebook Reels and YouTube Shorts. A blocked channel keeps its own queue.
 
 The project feed list is in `config/anime_news_feeds.json`. A local
@@ -121,6 +124,9 @@ Undated entries and possible rumours can be inspected in
 `output/v12/news_review_queue.json`. Set `CT_V14_NEWS_AUTOPUBLISH=false` to
 pause news delivery. The `--receipts` report includes source availability,
 per-platform backlog and the latest confirmed news IDs under `channels.news`.
+The `source_photo_music` receipts identify confirmed uploads of this format.
+Run `.venv/bin/python ct_v14_news_publish.py --stage-preview` to watch the
+latest available bulletin on the configured media host before social delivery.
 
 To refresh analytics, supply `data/analytics_daily.csv` with
 `date,pageviews,source,story_url` columns. Results go to `output/growth_report.json`.
@@ -135,8 +141,8 @@ Run the scheduler once per minute from Oracle cron:
 
 The worker schedules at most one fresh story per hourly slot. It records image
 and video delivery attempts in SQLite. Meta or YouTube results that cannot be
-confirmed are marked for reconciliation and are never blindly retried. A GitHub
-Actions deployment does not itself create or publish a post.
+confirmed are marked for reconciliation. Deployment executes one normal scheduler
+poll using the site's configured publication settings.
 
 From the Oracle checkout, run `.venv/bin/python ct_v14_scheduler.py --status` to
 see module receipt counts, recent results, the next IST slots and preparation errors.

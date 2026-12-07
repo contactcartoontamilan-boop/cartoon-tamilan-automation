@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 import json
 import os
@@ -8,10 +9,14 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from PIL import Image
+import numpy as np
 
 import ct_v14_news_publish as news
 import ct_v14_video_publish as video
 from ct_v14_news_media import bulletin_text, render_bulletin
+from ct_v14_news_music import music_mood
+from ct_v14_news_photos import SourcePhotoUnavailable, _article_photos, _studio_photos, source_photo
 from ct_v14_youtube_reconnect import KEYS, replace_credentials
 from ct_v14_oracle_setup import MARKER, configure_flags
 from v12_news import discover_news
@@ -169,12 +174,92 @@ class OfficialNewsTests(unittest.TestCase):
         configure_flags(path)
         self.assertEqual(path.read_text(), disabled)
 
-    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("espeak-ng"), "Requires Oracle media tools")
-    def test_original_bulletin_has_vertical_video_and_actual_aac(self):
-        movie = render_bulletin(self.item, self.root)
+    def test_feed_and_same_article_preserve_update_photo_and_credit(self):
+        url = "https://cdn.example/winter.jpg"
+        feed = ('<rss version="2.0"><channel><item><title>Winter trailer</title>'
+                '<link>https://studio.example/trailer</link><pubDate>Mon, 07 Dec 2026 08:00:00 GMT</pubDate>'
+                f'<enclosure type="image/jpeg" url="{url}"/></item></channel></rss>')
+        row, = self.discover(self.source, feed)
+        self.assertEqual(row["photo_candidates"][0]["url"], url)
+        self.assertEqual(news.admit(self.source, [dict(row, photo_candidates=[])], self.now, self.db), 1)
+        self.assertEqual(news.admit(self.source, [row], self.now, self.db), 0)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(json.loads(db.execute("SELECT candidates FROM item_photos").fetchone()[0])[0]["url"], url)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 3)
+        html = (f'<meta property="og:image" content="{url}"><article><figure><img src="{url}">'
+                '<figcaption>© Winter Studio</figcaption></figure></article>'
+                '<aside><img src="/unrelated.jpg"></aside>')
+        self.assertEqual(_article_photos(html, row["source_link"]), [
+            {"url": url, "origin": "article_photo", "credit": "© Winter Studio"}])
+        self.assertEqual(_article_photos('<link rel="canonical" href="/different">'+html, row["source_link"]), [])
+        stream = BytesIO()
+        Image.new("RGB", (640, 360), "orange").save(stream, "JPEG")
+        with patch("ct_v14_news_photos._read", side_effect=[(html.encode(), row["source_link"]),
+                                                            (stream.getvalue(),url)]) as read:
+            image, source = source_photo(row, [])
+            self.assertEqual(image.size, (640,360))
+            self.assertEqual(source["url"], url)
+            self.assertEqual(read.call_count, 2)
+        studio = _studio_photos("https://www.youtube.com/watch?v=Abc123Def45", [
+            {"url":"https://i.ytimg.com/vi/OtherVid123/0.jpg"}, {"url":"https://fan.example/pic.jpg"}])
+        self.assertTrue(all("i.ytimg.com/vi/Abc123Def45/" in s["url"] for s in studio))
+
+    def test_missing_photo_waits_without_upload_then_recovers(self):
+        news.admit(self.source, [self.item], self.now, self.db)
+        with patch.dict(os.environ, self.gates), patch.object(news, "render_bulletin", side_effect=SourcePhotoUnavailable), \
+                patch.object(news, "publish_verified_video") as sender:
+            self.assertEqual(set(news.deliver_news(self.now, database=self.db).values()), {"waiting_source_photo"})
+            self.assertEqual(news.deliver_news(self.now+timedelta(minutes=29), database=self.db), {})
+            sender.assert_not_called()
+        with patch.dict(os.environ, self.gates), patch.object(news, "_publish_one", return_value={
+                "published": True, "remote_id": "123", "news_media": {
+                    "format": news.FORMAT, "photo_origin": "article_photo", "photo_host": "studio.example",
+                    "music_mood": "warm"}}):
+            news.deliver_news(self.now+timedelta(minutes=30), database=self.db)
+        report = news.delivery_report(self.db)
+        self.assertEqual(report["source_photo_music"]["instagram_reel"]["music_mood"], "warm")
+
+    def test_upload_marks_only_newly_submitted_file_and_instagram_cover(self):
+        item = {"platform":"instagram_reel","story_url":self.item["source_link"],"id":"cover",
+                "caption":"news","video_sha256":"a"*64}
+        with patch.object(video, "_require_live"):
+            args = dict(sender=lambda payload: {"id": "123"}, confirm=video.CONFIRMATION, journal=self.root/"journal")
+            self.assertEqual(video.publish_verified_video(item, **args)["submitted_sha256"], "a"*64)
+            self.assertNotIn("submitted_sha256", video.publish_verified_video(item, **args))
+        from social import instagram
+        with patch.object(instagram,"_instagram_id_and_token",return_value=("ig","token")), \
+                patch.object(instagram,"graph_post") as post:
+            instagram.create_reel_container("https://media.example/x.mp4","news",thumb_offset=0)
+            self.assertEqual(post.call_args.args[2]["thumb_offset"], 0)
+            instagram.create_reel_container("https://media.example/y.mp4","episode")
+            self.assertNotIn("thumb_offset", post.call_args.args[2])
+        self.assertEqual([music_mood(s) for s in ("Space battle", "Marriage", "Tribute", "Comedy", "Premiere")],
+                         ["adventure", "warm", "reflective", "playful", "cinematic"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Requires Oracle media tools")
+    def test_bulletin_opening_frame_shows_source_art_and_music_is_audible(self):
+        picture = Image.new("RGB", (640,360), (210,36,45))
+        picture.paste((25,42,200), (320,0,640,360))
+        (self.root/"bulletin.mp4").write_bytes(b"legacy text-only file")
+        with patch("ct_v14_news_media.source_photo", return_value=(picture,{
+                "url":"https://art.example/winter.jpg", "origin":"feed_photo", "credit":"Winter Studio"})):
+            movie = render_bulletin(self.item, self.root)
+        self.assertNotEqual(movie, self.root/"bulletin.mp4")
         streams = json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams",
                                                        "-of","json",str(movie)]))["streams"]
         self.assertEqual((streams[0]["codec_name"], streams[0]["width"], streams[0]["height"]), ("h264",720,1280))
-        self.assertEqual(streams[1]["codec_name"], "aac")
+        self.assertEqual([(s["codec_type"], s["codec_name"]) for s in streams], [("video","h264"),("audio","aac")])
+        self.assertEqual(streams[1]["channels"], 2)
         self.assertGreater(float(streams[1]["duration"]), 5)
+        frame = subprocess.check_output(["ffmpeg","-v","error","-i",str(movie),"-frames:v","1",
+                                         "-f","image2pipe","-c:v","png","-threads","1","pipe:1"])
+        with Image.open(BytesIO(frame)) as image:
+            np.testing.assert_allclose(image.getpixel((180,430)), (210,36,45), atol=10)
+            np.testing.assert_allclose(image.getpixel((540,430)), (25,42,200), atol=10)
+        raw = subprocess.check_output(["ffmpeg","-v","error","-ss","2","-i",str(movie),"-t","2",
+                                       "-map","0:a:0","-f","f32le","pipe:1"])
+        samples = np.frombuffer(raw, dtype="<f4")
+        self.assertTrue(0.035 < float(np.sqrt(np.mean(samples*samples))) < 0.60)
+        record = json.loads(movie.with_name("media.json").read_text())
+        self.assertEqual((record["photo_credit"],record["audio"]), ("Winter Studio","instrumental_only"))
         self.assertEqual(render_bulletin(self.item, self.root), movie)

@@ -2,12 +2,14 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 
-from ct_v14_news_media import BEATS, bulletin_text, render_bulletin
+from ct_v14_news_media import BEATS, FORMAT, bulletin_text, render_bulletin
+from ct_v14_news_photos import SourcePhotoUnavailable
 from ct_v14_video_publish import CONFIRMATION, ENABLE_FLAGS, YOUTUBE_INVALID_GRANT, publish_verified_video
 
 DATABASE = Path("data/v14_news.sqlite3")
@@ -36,6 +38,11 @@ def _connect(path):
             PRIMARY KEY (source_link, platform));
         CREATE INDEX IF NOT EXISTS runnable ON jobs(platform,status,next_at);
         CREATE TABLE IF NOT EXISTS pauses(platform TEXT PRIMARY KEY, until TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS item_photos(source_link TEXT PRIMARY KEY, candidates TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS post_media(
+            source_link TEXT NOT NULL, platform TEXT NOT NULL, remote_id TEXT NOT NULL,
+            format TEXT NOT NULL, photo_origin TEXT NOT NULL, photo_host TEXT NOT NULL, music_mood TEXT NOT NULL,
+            PRIMARY KEY(source_link,platform));
     """)
     return db
 
@@ -59,6 +66,9 @@ def admit(source, drafts, now, database=DATABASE):
             inserted = db.execute("INSERT OR IGNORE INTO items VALUES (?,?,?,?,?,?)", (
                 row["source_link"], row["source"], row["headline"], when.isoformat(), row["category"],
                 int(row["studio_video"])))
+            if row.get("photo_candidates"):
+                db.execute("INSERT OR REPLACE INTO item_photos VALUES (?,?)",
+                           (row["source_link"], json.dumps(row["photo_candidates"], ensure_ascii=False)))
             if inserted.rowcount == 1:
                 count += 1
                 db.executemany("INSERT INTO jobs(source_link,platform,status,next_at,updated) VALUES (?,?,'pending',?,?)",
@@ -75,22 +85,60 @@ def _publish_one(row, media, journal):
         return publish_verified_video(item, confirm=CONFIRMATION, journal=journal,
                                       expected_remote_id=row["remote_id"] or "")
     video = render_bulletin(row, Path(media)/key[:24])
+    record = json.loads(video.with_name("media.json").read_text(encoding="utf-8"))
+    _, _, caption = bulletin_text(row, photo_credit=record["photo_credit"])
     with video.open("rb") as stream:
-        digest = hashlib.sha256()
-        for block in iter(lambda: stream.read(1024*1024), b""):
-            digest.update(block)
-    _, _, caption = bulletin_text(row)
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     item.update(youtube_title=row["headline"][:100], youtube_tags=["CartoonTamilan",
                 BEATS.get(row["category"], BEATS["animation"])[1], "Tamil", "Shorts"],
-                caption=caption, video_file=str(video), video_sha256=digest.hexdigest())
-    return publish_verified_video(item, confirm=CONFIRMATION, journal=journal)
+                caption=caption, video_file=str(video), video_sha256=digest, thumb_offset=0)
+    result = publish_verified_video(item, confirm=CONFIRMATION, journal=journal)
+    if result.get("remote_id") and result.get("submitted_sha256") == digest:
+        result["news_media"] = record
+    return result
+
+
+def preview_latest(database=DATABASE, media=MEDIA, *, stage=False):
+    """Render a currently admitted update without adding a job or calling a social channel."""
+    path = Path(database)
+    if not path.is_file():
+        return {"status": "no_news_yet"}
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        photos = db.execute("SELECT 1 FROM sqlite_master WHERE name='item_photos' AND type='table'").fetchone()
+        if photos:
+            rows = db.execute("SELECT i.*,p.candidates AS photo_candidates FROM items i "
+                              "LEFT JOIN item_photos p USING(source_link) ORDER BY published_at DESC LIMIT 5").fetchall()
+        else:
+            rows = db.execute("SELECT * FROM items ORDER BY published_at DESC LIMIT 5").fetchall()
+    for row in rows:
+        key = hashlib.sha256(row["source_link"].encode()).hexdigest()[:24]
+        try:
+            video = render_bulletin(row, Path(media)/key)
+        except SourcePhotoUnavailable:
+            continue
+        record = json.loads(video.with_name("media.json").read_text(encoding="utf-8"))
+        streams = json.loads(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height,channels",
+             "-of", "json", str(video)], timeout=30))["streams"]
+        preview = dict(status="rendered", headline=row["headline"], source=row["source"],
+                       file=str(video), streams=streams, **record)
+        if stage:
+            from ct_v14_video_publish import _publish_video_media_url
+            with video.open("rb") as asset:
+                digest = hashlib.file_digest(asset, "sha256").hexdigest()
+            preview["preview_url"] = _publish_video_media_url({"video_file": str(video), "video_sha256": digest})
+        return preview
+    return {"status": "waiting_source_photo" if rows else "no_news_yet"}
 
 
 def _deliver_job(db, row, now, media, journal):
     reason = remote = None
+    evidence = None
     try:
         result = _publish_one(row, media, journal)
         remote = result.get("remote_id")
+        evidence = result.get("news_media")
         if remote and result.get("published") is True:
             state = "published"
         elif remote and result.get("status") == "processing":
@@ -100,16 +148,22 @@ def _deliver_job(db, row, now, media, journal):
         else:
             state = "needs_reconciliation"
         reason = result.get("error") or result.get("error_type")
+    except SourcePhotoUnavailable:
+        state, reason = "waiting_source_photo", "No usable photo from the official update"
     except (PermissionError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         # A local error can retry through the same durable publisher claim.
         state = "processing" if row["prior_status"] == "processing" else "preparation_failed"
         reason = type(exc).__name__
-    delay = {"processing": 2, "preparation_failed": 15, "preflight_wait": 15}.get(state, 0)
+    delay = {"processing": 2, "preparation_failed": 15, "preflight_wait": 15, "waiting_source_photo": 30}.get(state, 0)
     next_at = (now + timedelta(minutes=delay)).isoformat()
     with db:
         db.execute("UPDATE jobs SET status=?,next_at=?,updated=?,remote_id=COALESCE(?,remote_id),reason=? "
                    "WHERE platform=? AND source_link=?",
                    (state, next_at, now.isoformat(), remote, reason, row["platform"], row["source_link"]))
+        if evidence and remote and state in {"published", "processing"}:
+            db.execute("INSERT OR REPLACE INTO post_media VALUES (?,?,?,?,?,?,?)",
+                       (row["source_link"], row["platform"], remote, evidence["format"], evidence["photo_origin"],
+                        evidence["photo_host"], evidence["music_mood"]))
         if row["platform"] == "youtube_short" and state == "preflight_wait" and reason == YOUTUBE_INVALID_GRANT:
             db.execute("INSERT OR REPLACE INTO pauses VALUES (?,?)", (row["platform"], next_at))
     return state
@@ -136,8 +190,9 @@ def deliver_news(now=None, *, database=DATABASE, media=MEDIA, journal=JOURNAL):
             if poll:
                 outcomes[platform] = _deliver_job(db, poll, now, media, journal)
             fresh = db.execute("""
-                SELECT i.*,j.platform,j.status AS prior_status FROM jobs j JOIN items i USING(source_link)
-                WHERE j.platform=? AND status IN ('pending','preflight_wait','preparation_failed')
+                SELECT i.*,j.platform,j.status AS prior_status,a.candidates AS photo_candidates
+                FROM jobs j JOIN items i USING(source_link) LEFT JOIN item_photos a USING(source_link)
+                WHERE j.platform=? AND status IN ('pending','preflight_wait','preparation_failed','waiting_source_photo')
                   AND next_at<=? AND NOT EXISTS(SELECT 1 FROM pauses WHERE platform=j.platform AND until>?)
                 ORDER BY (status='preflight_wait') DESC,next_at,published_at,source_link LIMIT 1
             """, (platform, now.isoformat(), now.isoformat())).fetchone()
@@ -172,11 +227,12 @@ def _permalink(platform, remote_id):
 
 def delivery_report(database=DATABASE, *, provider_links=False):
     path = Path(database)
-    result = {"counts": {}, "latest_published": {}, "last_issue": {}}
+    result = {"counts": {}, "latest_published": {}, "source_photo_music": {}, "last_issue": {}}
     if not path.is_file():
         return result
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        has_media = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='post_media'").fetchone()
         for p, s, count in db.execute("SELECT platform,status,count(*) FROM jobs GROUP BY platform,status"):
             result["counts"].setdefault(p, {})[s] = count
         for platform in PLATFORMS:
@@ -193,4 +249,28 @@ def delivery_report(database=DATABASE, *, provider_links=False):
                                "ORDER BY updated DESC LIMIT 1", (platform,)).fetchone()
             if issue:
                 result["last_issue"][platform] = dict(issue)
+            if has_media:
+                receipt = db.execute("""
+                    SELECT j.remote_id,j.updated,i.headline,m.photo_origin,m.photo_host,m.music_mood
+                    FROM jobs j JOIN items i USING(source_link) JOIN post_media m USING(source_link,platform,remote_id)
+                    WHERE j.platform=? AND j.status='published' AND m.format=?
+                    ORDER BY j.updated DESC LIMIT 1
+                """, (platform, FORMAT)).fetchone()
+                if receipt:
+                    record = dict(receipt)
+                    if provider_links:
+                        latest = result["latest_published"].get(platform, {})
+                        link = (latest.get("permalink") if latest.get("remote_id") == record["remote_id"]
+                                else _permalink(platform, record["remote_id"]))
+                        if link:
+                            record["permalink"] = link
+                    result["source_photo_music"][platform] = record
     return result
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Preview the latest official news Reel")
+    parser.add_argument("--stage-preview", action="store_true", help="Also verify the MP4 on the public media host")
+    args = parser.parse_args()
+    print(json.dumps({"news_preview": preview_latest(stage=args.stage_preview)}, ensure_ascii=False))

@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import feedparser
+from ct_v14_news_photos import feed_photos
 import requests
 from bs4 import BeautifulSoup
 
@@ -137,6 +138,7 @@ def discover_news(sources, session=None, max_per_source=5):
                 "published_at": published, "news_autopublish": bool(eligible),
                 "category": source.get("category", "animation"),
                 "studio_video": bool(channel),
+                "photo_candidates": feed_photos(entry, link),
                 "editorial_status": "source_verification_required",
                 "image_rights_confirmed": False,
                 "must_verify_facts": True,

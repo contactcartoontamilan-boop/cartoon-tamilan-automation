@@ -49,5 +49,8 @@ jobs:
             .venv/bin/python ct_v14_scheduler.py --poll-seconds 0 >> logs/v14_scheduler.log 2>&1
             .venv/bin/python ct_v14_meta_reconcile.py --probe-image
             .venv/bin/python ct_v14_scheduler.py --receipts
+            if [ "${CT_V14_NEWS_AUTOPUBLISH:-false}" = true ] && [ -n "${PUBLIC_MEDIA_BASE_URL:-}" ] && [ -n "${PUBLIC_MEDIA_DIR:-}" ]; then
+              .venv/bin/python ct_v14_news_publish.py --stage-preview
+            fi
           '
           rm -f ~/.ssh/oracle_key

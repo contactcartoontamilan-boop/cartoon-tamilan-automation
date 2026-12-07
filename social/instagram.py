@@ -32,9 +32,13 @@ def create_image_container(image_url, caption):
     return graph_post(f"{ig_id}/media", token, {"image_url": image_url, "caption": caption})
 
 
-def create_reel_container(video_url, caption, share_to_feed=True):
+def create_reel_container(video_url, caption, share_to_feed=True, *, thumb_offset=None):
     ig_id, token = _instagram_id_and_token()
-    return graph_post(f"{ig_id}/media", token, {"media_type": "REELS", "video_url": video_url, "caption": caption, "share_to_feed": str(share_to_feed).lower()})
+    data = {"media_type": "REELS", "video_url": video_url, "caption": caption,
+            "share_to_feed": str(share_to_feed).lower()}
+    if thumb_offset is not None:
+        data["thumb_offset"] = thumb_offset
+    return graph_post(f"{ig_id}/media", token, data)
 
 
 def wait_until_container_ready(container_id, timeout_seconds=600, poll_seconds=10):

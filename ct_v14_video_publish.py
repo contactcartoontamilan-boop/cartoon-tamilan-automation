@@ -204,8 +204,11 @@ def _publish_video_media_url(item: dict) -> str:
     destination_dir = Path(media_dir).expanduser()
     destination_dir.mkdir(parents=True, exist_ok=True)
     destination = destination_dir / name
-    if not destination.exists():
-        shutil.copy2(source, destination)
+    if not destination.exists() or destination.stat().st_size != source.stat().st_size:
+        with tempfile.TemporaryDirectory(dir=destination_dir) as tmp:
+            staged = Path(tmp) / name
+            shutil.copy2(source, staged)
+            staged.replace(destination)
     public_url = media_base + "/" + quote(name, safe="")
     response = requests.head(public_url, timeout=(10, 30), allow_redirects=False)
     if response.status_code != 200:
@@ -224,7 +227,8 @@ def _publish_instagram_video(item: dict, media_type: str) -> dict:
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("Instagram video must be reachable at a public HTTPS URL")
     if media_type == "REELS":
-        container = create_reel_container(media_url, item["caption"], share_to_feed=True)
+        cover = {"thumb_offset": item["thumb_offset"]} if "thumb_offset" in item else {}
+        container = create_reel_container(media_url, item["caption"], share_to_feed=True, **cover)
     else:
         version = os.getenv("META_GRAPH_VERSION", "v26.0").strip()
         response = requests.post(
@@ -848,6 +852,7 @@ def publish_verified_video(item, *, confirm, journal, sender=None, outdir=None,
             connection.commit()
             return {"status": "processing" if state == "processing" else "completed",
                     "published": state == "published", "platform": platform, "remote_id": remote_id,
+                    **({"submitted_sha256": item["video_sha256"]} if item.get("video_sha256") and not resume else {}),
                     **({"youtube_status": result["youtube_status"]} if "youtube_status" in result else {})}
         except YouTubeGrantError as exc:
             connection.execute("UPDATE deliveries SET status='preflight_wait',error=? "

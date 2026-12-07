@@ -45,7 +45,7 @@ def channel_report(journal=None):
         except (OSError, ValueError, TypeError, AttributeError):
             report["news"]["configuration"] = "unreadable"
     report["news"]["automatic_enabled"] = enabled()
-    report["news"]["delivery"] = delivery_report()
+    report["news"]["delivery"] = delivery_report(provider_links=True)
     path = Path(journal or JOURNAL)
     report["youtube"] = []
     if path.is_file():

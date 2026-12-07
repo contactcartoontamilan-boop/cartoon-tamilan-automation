@@ -718,7 +718,7 @@ def run(outdir: str | Path = "output/v14/image_posts", *,
 
 
 def publish_verified_video(item, *, confirm, journal, sender=None, outdir=None,
-                           episode_once=False, expected_digest=None):
+                           episode_once=False, expected_digest=None, expected_remote_id=None):
     """Send a prepared item using the platform adapter and its durable delivery journal."""
     platform, story_url = item["platform"], item["story_url"]
     _require_live(item, confirm)
@@ -729,6 +729,9 @@ def publish_verified_video(item, *, confirm, journal, sender=None, outdir=None,
             "SELECT status,remote_id,error,draft_id FROM deliveries WHERE platform=? AND draft_id=?",
             (platform, item["id"]),
         ).fetchone()
+        if expected_remote_id is not None and (not prior or not expected_remote_id or prior[1] != expected_remote_id):
+            return {"status": "needs_reconciliation", "published": False, "platform": platform,
+                    "remote_id": expected_remote_id or None, "error": "Saved remote video ID differs from the delivery journal"}
         if episode_once and prior is None:
             from ct_episode_discovery import canonical_story
             target = canonical_story(story_url)

@@ -117,6 +117,9 @@ class OfficialNewsTests(unittest.TestCase):
         args = dict(confirm=video.CONFIRMATION,journal=path)
         sender = Mock(side_effect=[video.YouTubeGrantError(video.YOUTUBE_INVALID_GRANT), {"id":"Abc123Def45"}])
         with patch.object(video, "_require_live"):
+            missing = video.publish_verified_video(item, sender=sender, expected_remote_id="previouslyAccepted", **args)
+            self.assertEqual(missing["status"], "needs_reconciliation")
+            sender.assert_not_called()
             self.assertEqual(video.publish_verified_video(item, sender=sender, **args)["status"], "preflight_wait")
             self.assertTrue(video.publish_verified_video(item, sender=sender, **args)["published"])
             self.assertTrue(video.publish_verified_video(item, sender=sender, **args)["published"])
@@ -126,6 +129,19 @@ class OfficialNewsTests(unittest.TestCase):
             self.assertEqual(video.publish_verified_video(other, sender=unknown, **args)["status"], "needs_reconciliation")
             self.assertEqual(video.publish_verified_video(other, sender=unknown, **args)["status"], "already_attempted")
             unknown.assert_called_once()
+
+    def test_facebook_polls_same_id_while_new_items_are_waiting(self):
+        news.admit(self.source, [self.item], self.now, self.db)
+        gates = dict(self.gates, CT_V14_ENABLE_INSTAGRAM_REELS="false", CT_V14_ENABLE_YOUTUBE_SHORTS="false")
+        outcome = [{"status":"processing","remote_id":"41"}, {"published":True,"remote_id":"41"},
+                   {"status":"processing","remote_id":"42"}]
+        with patch.dict(os.environ,gates), patch.object(news,"_publish_one", side_effect=outcome) as calls:
+            news.deliver_news(self.now, database=self.db)
+            news.admit(self.source, [dict(self.item,source_link="https://studio.example/second")], self.now, self.db)
+            news.deliver_news(self.now+timedelta(minutes=2),database=self.db)
+        self.assertEqual(calls.call_args_list[1].args[0]["remote_id"], "41")
+        self.assertEqual(calls.call_args_list[2].args[0]["source_link"], "https://studio.example/second")
+        self.assertEqual(news.delivery_report(self.db)["counts"]["facebook_reel"], {"processing":1,"published":1})
 
     def test_refresh_scope_and_secret_file_update(self):
         old = self.root/".env"

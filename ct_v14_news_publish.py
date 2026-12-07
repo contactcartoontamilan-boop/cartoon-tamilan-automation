@@ -69,18 +69,50 @@ def admit(source, drafts, now, database=DATABASE):
 def _publish_one(row, media, journal):
     link = row["source_link"]
     key = hashlib.sha256(link.encode()).hexdigest()
+    item = dict(platform=row["platform"], story_url=link, story_title=row["headline"],
+                id=hashlib.sha256((row["platform"]+"\n"+link).encode()).hexdigest()[:24])
+    if row["prior_status"] == "processing":
+        return publish_verified_video(item, confirm=CONFIRMATION, journal=journal,
+                                      expected_remote_id=row["remote_id"] or "")
     video = render_bulletin(row, Path(media)/key[:24])
     with video.open("rb") as stream:
         digest = hashlib.sha256()
         for block in iter(lambda: stream.read(1024*1024), b""):
             digest.update(block)
     _, _, caption = bulletin_text(row)
-    item = dict(platform=row["platform"], story_url=link, story_title=row["headline"],
-                youtube_title=row["headline"][:100], youtube_tags=["CartoonTamilan",
-                    BEATS.get(row["category"], BEATS["animation"])[1], "Tamil", "Shorts"],
-                caption=caption, video_file=str(video), video_sha256=digest.hexdigest(),
-                id=hashlib.sha256((row["platform"]+"\n"+link).encode()).hexdigest()[:24])
+    item.update(youtube_title=row["headline"][:100], youtube_tags=["CartoonTamilan",
+                BEATS.get(row["category"], BEATS["animation"])[1], "Tamil", "Shorts"],
+                caption=caption, video_file=str(video), video_sha256=digest.hexdigest())
     return publish_verified_video(item, confirm=CONFIRMATION, journal=journal)
+
+
+def _deliver_job(db, row, now, media, journal):
+    reason = remote = None
+    try:
+        result = _publish_one(row, media, journal)
+        remote = result.get("remote_id")
+        if remote and result.get("published") is True:
+            state = "published"
+        elif remote and result.get("status") == "processing":
+            state = "processing"
+        elif result.get("status") == "preflight_wait":
+            state = "preflight_wait"
+        else:
+            state = "needs_reconciliation"
+        reason = result.get("error") or result.get("error_type")
+    except (PermissionError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        # A local error can retry through the same durable publisher claim.
+        state = "processing" if row["prior_status"] == "processing" else "preparation_failed"
+        reason = type(exc).__name__
+    delay = {"processing": 2, "preparation_failed": 15, "preflight_wait": 15}.get(state, 0)
+    next_at = (now + timedelta(minutes=delay)).isoformat()
+    with db:
+        db.execute("UPDATE jobs SET status=?,next_at=?,updated=?,remote_id=COALESCE(?,remote_id),reason=? "
+                   "WHERE platform=? AND source_link=?",
+                   (state, next_at, now.isoformat(), remote, reason, row["platform"], row["source_link"]))
+        if row["platform"] == "youtube_short" and state == "preflight_wait" and reason == YOUTUBE_INVALID_GRANT:
+            db.execute("INSERT OR REPLACE INTO pauses VALUES (?,?)", (row["platform"], next_at))
+    return state
 
 
 def deliver_news(now=None, *, database=DATABASE, media=MEDIA, journal=JOURNAL):
@@ -95,45 +127,50 @@ def deliver_news(now=None, *, database=DATABASE, media=MEDIA, journal=JOURNAL):
             if os.getenv(ENABLE_FLAGS[platform], "").strip().lower() != "true":
                 outcomes[platform] = "disabled"
                 continue
-            row = db.execute("""
-                SELECT i.*,j.platform FROM jobs j JOIN items i USING(source_link)
-                WHERE j.platform=? AND status IN ('pending','preflight_wait','processing','preparation_failed')
-                  AND next_at<=? AND NOT EXISTS(SELECT 1 FROM pauses WHERE platform=j.platform AND until>?)
+            # Poll an accepted remote ID even when fresh releases keep filling the queue.
+            poll = db.execute("""
+                SELECT i.*,j.platform,j.status AS prior_status,j.remote_id FROM jobs j JOIN items i USING(source_link)
+                WHERE platform=? AND status='processing' AND next_at<=?
                 ORDER BY next_at,published_at,source_link LIMIT 1
+            """, (platform, now.isoformat())).fetchone()
+            if poll:
+                outcomes[platform] = _deliver_job(db, poll, now, media, journal)
+            fresh = db.execute("""
+                SELECT i.*,j.platform,j.status AS prior_status FROM jobs j JOIN items i USING(source_link)
+                WHERE j.platform=? AND status IN ('pending','preflight_wait','preparation_failed')
+                  AND next_at<=? AND NOT EXISTS(SELECT 1 FROM pauses WHERE platform=j.platform AND until>?)
+                ORDER BY (status='preflight_wait') DESC,next_at,published_at,source_link LIMIT 1
             """, (platform, now.isoformat(), now.isoformat())).fetchone()
-            if not row:
-                continue
-            reason = remote = None
-            try:
-                result = _publish_one(row, media, journal)
-                remote = result.get("remote_id")
-                if remote and result.get("published") is True:
-                    state = "published"
-                elif remote and result.get("status") == "processing":
-                    state = "processing"
-                elif result.get("status") == "preflight_wait":
-                    state = "preflight_wait"
-                else:
-                    state = "needs_reconciliation"
-                reason = result.get("error") or result.get("error_type")
-            except (PermissionError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                # Publication exceptions after a request are captured by publish_verified_video.
-                # Repeat preparation through the same idempotent journal after a local failure.
-                state = "preparation_failed"
-                reason = type(exc).__name__
-            delay = {"processing": 2, "preparation_failed": 15, "preflight_wait": 15}.get(state, 0)
-            next_at = (now + timedelta(minutes=delay)).isoformat()
-            with db:
-                db.execute("UPDATE jobs SET status=?,next_at=?,updated=?,remote_id=COALESCE(?,remote_id),reason=? "
-                           "WHERE platform=? AND source_link=?",
-                           (state, next_at, now.isoformat(), remote, reason, platform, row["source_link"]))
-                if platform == "youtube_short" and state == "preflight_wait" and reason == YOUTUBE_INVALID_GRANT:
-                    db.execute("INSERT OR REPLACE INTO pauses VALUES (?,?)", (platform, next_at))
-            outcomes[platform] = state
+            if fresh:
+                outcomes[platform] = _deliver_job(db, fresh, now, media, journal)
     return outcomes
 
 
-def delivery_report(database=DATABASE):
+def _permalink(platform, remote_id):
+    from urllib.parse import urljoin, urlsplit
+    import requests
+    from social.meta_common import graph_get, MetaAPIError
+    if platform == "youtube_short":
+        return "https://www.youtube.com/shorts/" + remote_id
+    token = os.getenv("META_PAGE_ACCESS_TOKEN")
+    if not token or not str(remote_id).isdigit():
+        return None
+    field, domain = (("permalink", "instagram.com") if platform == "instagram_reel"
+                     else ("permalink_url", "facebook.com"))
+    try:
+        data = graph_get(str(remote_id), token, {"fields": field})
+        value = data.get(field)
+        if value:
+            url = urljoin("https://www."+domain, value)
+            parts = urlsplit(url)
+            if parts.scheme == "https" and parts.hostname in {domain, "www."+domain} and not parts.username:
+                return url
+    except (ValueError, requests.RequestException, MetaAPIError):
+        pass
+    return None
+
+
+def delivery_report(database=DATABASE, *, provider_links=False):
     path = Path(database)
     result = {"counts": {}, "latest_published": {}, "last_issue": {}}
     if not path.is_file():
@@ -148,6 +185,10 @@ def delivery_report(database=DATABASE):
                              (platform,)).fetchone()
             if row:
                 result["latest_published"][platform] = dict(row)
+                if provider_links:
+                    link = _permalink(platform, row["remote_id"])
+                    if link:
+                        result["latest_published"][platform]["permalink"] = link
             issue = db.execute("SELECT updated,status,reason FROM jobs WHERE platform=? AND reason IS NOT NULL "
                                "ORDER BY updated DESC LIMIT 1", (platform,)).fetchone()
             if issue:

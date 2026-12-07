@@ -58,6 +58,21 @@ def _canonical_link(parts):
     return urlunsplit(("https", parts.hostname.lower().rstrip("."), parts.path or "/", urlencode(params), ""))
 
 
+def _channel_owner(node, expected):
+    """Atom may encode the channel resource without the UC prefix, or in author/uri."""
+    declared = []
+    if node.get("yt_channelid"):
+        declared.append(str(node["yt_channelid"]))
+    identity = str(node.get("id") or "")
+    if identity.startswith("yt:channel:"):
+        declared.append(identity.removeprefix("yt:channel:"))
+    author_url = str((node.get("author_detail") or {}).get("href") or "")
+    match = re.fullmatch(r"https?://(?:www\.)?youtube\.com/channel/(UC[\w-]{22})/?", author_url, re.ASCII)
+    if match:
+        declared.append(match[1])
+    return bool(declared) and all(identity in (expected, expected[2:]) for identity in declared)
+
+
 def discover_news(sources, session=None, max_per_source=5):
     if not 1 <= max_per_source <= 100:
         raise ValueError("max_per_source must be between 1 and 100")
@@ -78,7 +93,7 @@ def discover_news(sources, session=None, max_per_source=5):
         channel = source.get("youtube_channel_id")
         if channel and (not re.fullmatch(r"UC[\w-]{22}", channel, flags=re.ASCII)
                         or url != "https://www.youtube.com/feeds/videos.xml?channel_id=" + channel
-                        or feed.feed.get("yt_channelid") != channel):
+                        or not _channel_owner(feed.feed, channel)):
             raise ValueError("Studio feed owner differs from the configured channel")
         for entry in feed.entries[:max_per_source]:
             link = str(entry.get("link") or "").strip()
@@ -94,10 +109,10 @@ def discover_news(sources, session=None, max_per_source=5):
                 continue
             link = _canonical_link(parsed)
             if channel:
-                video_id = entry.get("yt_videoid", "")
-                if (entry.get("yt_channelid") != channel or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id)
-                        or link not in ("https://www.youtube.com/watch?v=" + video_id,
-                                        "https://www.youtube.com/shorts/" + video_id)):
+                video_id = entry.get("yt_videoid") or str(entry.get("id") or "").removeprefix("yt:video:")
+                watch = parsed.path == "/watch" and [v for k,v in parse_qsl(parsed.query) if k == "v"] == [video_id]
+                if (not _channel_owner(entry, channel) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id)
+                        or not (watch or parsed.path in ("/shorts/" + video_id, "/live/" + video_id))):
                     continue
                 link = "https://www.youtube.com/watch?v=" + video_id
             title = unescape(str(entry.get("title") or ""))

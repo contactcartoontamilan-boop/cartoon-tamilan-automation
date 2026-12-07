@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import requests
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -78,7 +79,12 @@ def _refresh_news_sources(sources, queue_path=Path("output/v12/news_review_queue
             checks.append({"source": source.get("name"), "status": "ok", "items": len(drafts), "new": added})
             successes += 1
         except Exception as exc:
-            checks.append({"source": source.get("name"), "status": "failed", "error": type(exc).__name__})
+            problem = {"source": source.get("name"), "status": "failed", "error": type(exc).__name__}
+            if isinstance(exc, ValueError):
+                problem["reason"] = str(exc)[:130]
+            elif isinstance(exc, requests.HTTPError) and exc.response is not None:
+                problem["http_status"] = exc.response.status_code
+            checks.append(problem)
             drafts = [row for row in previous if row.get("source_feed") == url]
         for row in drafts:
             entries.setdefault(row["source_link"], row)
@@ -100,7 +106,8 @@ def refresh_intelligence() -> dict:
         except (OSError, json.JSONDecodeError):
             state = {}
     config = SOURCES if SOURCES.is_file() else DEFAULT_SOURCES
-    config_version = [str(config), config.stat().st_mtime_ns, enabled()] if config.is_file() else None
+    parser_version = Path(__file__).with_name("v12_news.py").stat().st_mtime_ns
+    config_version = [str(config), config.stat().st_mtime_ns, parser_version, enabled()] if config.is_file() else None
     stamp = state.get("refreshed_at")
     if stamp and state.get("news_config") == config_version:
         try:

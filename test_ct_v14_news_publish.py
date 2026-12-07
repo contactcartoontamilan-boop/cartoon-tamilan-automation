@@ -66,6 +66,12 @@ class OfficialNewsTests(unittest.TestCase):
         valid = self.discover(source, feed)
         self.assertTrue(valid[0]["news_autopublish"])
         self.assertEqual(valid[0]["source_link"], "https://www.youtube.com/watch?v=Abc123Def45")
+        # YouTube also uses the raw 22-character resource ID at the Atom feed root.
+        raw_id_feed = feed.replace(f"<yt:channelId>{channel}</yt:channelId>",
+                                   f"<id>yt:channel:{channel[2:]}</id><yt:channelId>{channel[2:]}</yt:channelId>", 1)
+        self.assertTrue(self.discover(source, raw_id_feed)[0]["news_autopublish"])
+        self.assertTrue(self.discover(source, feed.replace("<yt:channelId>"+channel+"</yt:channelId>",
+                            "<author><uri>https://www.youtube.com/channel/"+channel+"</uri></author>"))[0]["news_autopublish"])
         self.assertEqual(self.discover(source, feed.replace("/shorts/Abc", "/shorts/Xbc")), [])
         with self.assertRaises(ValueError):
             self.discover(source, feed.replace(channel, "UC" + "j"*22, 1))

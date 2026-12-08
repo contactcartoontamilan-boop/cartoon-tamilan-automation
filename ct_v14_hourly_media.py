@@ -366,6 +366,32 @@ def _create_reel_sound_design(music_path: Path, effects_path: Path,
 
 
 
+def _v15_master_rendered_audio(source: Path) -> None:
+    """Opt-in mastering of a freshly rendered file in its private work directory."""
+    from ct_v15_audio_preview import measure, ffmpeg
+
+    if shutil.disk_usage(source.parent).free < source.stat().st_size * 2 + 256 * 1024**2:
+        raise ValueError("Insufficient space for audio mastering")
+    before = measure(source)
+    pairs = (("measured_I", "input_i"), ("measured_TP", "input_tp"),
+             ("measured_LRA", "input_lra"), ("measured_thresh", "input_thresh"),
+             ("offset", "target_offset"))
+    filt = "loudnorm=I=-17:TP=-2.5:LRA=8" + "".join(
+        ":" + dest + "=" + str(float(before[src])) for dest, src in pairs
+    ) + ":linear=true"
+    target = source.with_name("v15_mastered_" + source.name)
+    ffmpeg(["-v", "error", "-n", "-i", str(source), "-map", "0:v:0", "-map", "0:a:0",
+            "-c:v", "copy", "-af", filt, "-ar", "48000", "-c:a", "aac",
+            "-b:a", "160k", "-movflags", "+faststart", str(target)], 900)
+    after = measure(target)
+    peak, loudness = float(after["input_tp"]), float(after["input_i"])
+    if not math.isfinite(peak) or not math.isfinite(loudness) or peak > -1 or not -19 <= loudness <= -15:
+        raise ValueError("V15 mastered audio did not pass loudness/peak quality gate")
+    if target.stat().st_size > 512 * 1024**2:
+        raise ValueError("V15 video exceeds existing uploader size limit")
+    target.replace(source)
+
+
 def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                   scene_dir: Path, *, narration_text: str | None = None,
                   output_name: str = "teaser.mp4", is_full_episode: bool = False,
@@ -400,6 +426,14 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
     frame_width, frame_height = output_size or (
         (1280, 720) if is_full_episode else (720, 1280)
     )
+    cinematic = os.getenv("CT_V15_RENDER_PROFILE", "").strip() == "fullhd_mastered"
+    if cinematic:
+        disk = shutil.disk_usage(folder)
+        if disk.used / disk.total >= .75:
+            raise ValueError("V15 rendering paused: disk usage at least 75%")
+        frame_width, frame_height = frame_width * 3 // 2, frame_height * 3 // 2
+        frame_width -= frame_width % 2
+        frame_height -= frame_height % 2
     frame_size = (frame_width, frame_height)
     frames = seconds * 24
 
@@ -515,6 +549,8 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                        check=True, timeout=max(300, math.ceil(actual_seconds * 6)))
         if voiced:
             from ct_v14_video_publish import _require_audio
+            if cinematic:
+                _v15_master_rendered_audio(work / output_name)
             _require_audio(work / output_name)
             (work / "narration.wav").replace(folder / "narration.wav")
         subtitles.replace(folder / "subtitles.srt")

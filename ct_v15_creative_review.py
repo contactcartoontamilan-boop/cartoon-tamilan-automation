@@ -48,7 +48,8 @@ def visual_signature(im):
     # Middle frame region reduces influence of subtitle and brand overlays.
     w, h = im.size
     core = im.crop((w//8, h//5, w*7//8, h*3//5)).convert("L")
-    pixels = list(core.resize((9, 8)).getdata())
+    small = core.resize((9, 8))
+    pixels = list(small.get_flattened_data() if hasattr(small, "get_flattened_data") else small.getdata())
     return sum((pixels[y*9+x] > pixels[y*9+x+1]) << (y*8+x)
                for y in range(8) for x in range(8))
 
@@ -174,7 +175,7 @@ def image_review(path, row):
     with Image.open(path) as opened:
         im = opened.convert("RGB")
     w, h = im.size
-    if min(w,h) < 630:
+    if max(w,h) < 1000 or min(w,h) < 600:
         warnings.append("low_resolution")
     preview = im.resize((128, 128)).convert("L")
     contrast = ImageStat.Stat(preview).stddev[0]
@@ -246,7 +247,8 @@ def main():
     sheet(frames, out/"posters.jpg")
     summary = {"created_at": datetime.now(timezone.utc).isoformat(), "mode": "offline_review_only",
                "assets_checked": len(results), "technical_errors": sum(bool(r.get("errors")) for r in results),
-               "review_warnings": sum(bool(r.get("warnings")) for r in results), "assets": results,
+               "review_warnings": sum(bool(r.get("warnings")) for r in results),
+               "total_warning_flags": sum(len(r.get("warnings", [])) for r in results), "assets": results,
                "note": "No publish approval; visual and audio sample checks are not semantic AI verification."}
     (out/"report.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({k:v for k,v in summary.items() if k!="assets"}, ensure_ascii=False, indent=2))

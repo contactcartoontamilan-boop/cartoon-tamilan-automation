@@ -98,7 +98,15 @@ def changed_runtime(old,new):
     for line in raw.splitlines():
         kind,name=line.split("\t",1)
         # Reject changes outside reviewed runtime and known candidate tooling.
-        if name in ALLOWED:
+        if name=="ctos/pipeline.py":
+            # Explicitly reviewed optional renderer switch, not a directory-wide allowlist.
+            # Future changes to this path still require explicit review.
+            if (kind!="M" or
+                git("rev-parse",old+":"+name).decode().strip()!="43e87846cb559d71f9c7727ba8cb2128e8429b57" or
+                git("rev-parse",new+":"+name).decode().strip()!="f61011a9f6b0e3e52ed36bddcc75348ae38acb33"):
+                raise ValueError("New ctos pipeline revision requires explicit review")
+            result.append((kind,name))
+        elif name in ALLOWED:
             if kind not in {"A","M"}:raise ValueError("Runtime deletion or rename")
             result.append((kind,name))
         elif name.startswith(".github/") or name.startswith("ct_v20_") and name.endswith(("_install.sh","_controller.py")) or name in {"ct_v15_master_setup.sh","ct_v20_integrate_live.py","ct_v21_creative_controller.py","ct_v22_live_controller.py","ct_v23_studio_verifier.py","ct_v30_studio_master.py"}:

@@ -701,6 +701,13 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
             scene_dir = manifest_path.parent / "scenes"
             source_cues = _split_cues(chapter, 105)
             studio_scenes = episode_scenes(story_url, source_cues)
+            v15_auto = os.getenv("CT_V15_AUTO_LOCAL_SCENES", "false").lower() == "true"
+            if v15_auto:
+                if api_enabled or not os.getenv("CT_V14_LOCAL_VOICE_ENABLED", "true").lower() == "true":
+                    raise ValueError("V15 local creative mode requires local voice and disabled AI media API")
+                from ct_v15_auto_scenes import local_cutaways
+                from ct_v15_visual import theme_for
+                studio_scenes = local_cutaways(story_url, source_cues, theme_for(series_title+" "+title), target, studio_scenes)
             if supports_chapter(story_url):
                 brief_path = target / "studio_scene_brief.json"
                 _write_json(brief_path, scene_brief(story_url, source_cues))
@@ -732,6 +739,9 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 output_name="youtube_full_episode_16x9.mp4",
                 is_full_episode=True, studio_scenes=studio_scenes,
             )
+            if v15_auto:
+                from ct_v15_auto_scenes import technical_gate
+                technical_gate(reel_path, long_path, target)
             video_path = reel_path
             outputs = (video_path, instagram_path, short_path, long_path)
             if any(not path.is_relative_to(root) or not path.is_file()
@@ -804,6 +814,8 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 "published": False,
                 "requires_human_review": True,
                 "studio_scene_count": len(studio_scenes),
+                "v15_local_scene_mode": v15_auto,
+                "v15_technical_gate": "pass" if v15_auto else "not_run",
                 "story_accuracy": "narration uses extracted owned chapter text verbatim",
             }]
             preview["multimedia_generation"] = {

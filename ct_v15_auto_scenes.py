@@ -103,7 +103,7 @@ def local_cutaways(story_url, cues, theme, target, existing=None):
         existing[i] = images[((i-1)//2) % len(images)]
     return existing
 
-def technical_gate(reel, full, target):
+def technical_gate(reel, full, target, *, instagram=None):
     """Hold a new bundle for technical errors or warnings; never approve semantics."""
     from ct_v15_creative_review import video_review
     target = Path(target)
@@ -111,8 +111,11 @@ def technical_gate(reel, full, target):
     qa = target / "v15-qa"
     qa.mkdir(exist_ok=True)
     report = {}
-    for name, path, is_full in (("reel", reel, False),("full_episode", full, True)):
-        q = video_review(Path(path), {}, qa, name, is_full)
+    videos = [("reel", reel, False,9/16),("full_episode", full, True,16/9)]
+    if instagram is not None:
+        videos.append(("instagram_feed_video",instagram,False,4/5))
+    for name, path, is_full, aspect in videos:
+        q = video_review(Path(path), {}, qa, name, is_full, aspect=aspect)
         report[name] = q
     hold = any(q.get("errors") or q.get("warnings") for q in report.values())
     payload = {"technical_gate":"hold" if hold else "pass",

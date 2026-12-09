@@ -144,3 +144,31 @@ jobs:
               assert profile("youtube_short",root)["target_seconds"]==75
           print("PRODUCTION_POLICY_AND_CREATIVE_GUARDS_PASS")
           PY
+      - name: Real SQLite Row news delivery regression
+        run: |
+          python3 - <<'PY'
+          import ast,sqlite3,hashlib,json,tempfile
+          from pathlib import Path
+          from ct_v15_tamil_news import script
+          # Exercise the actual delivery function with a real SQLite Row;
+          # rendering and network publication are explicitly mocked.
+          tree=ast.parse(Path("ct_v14_news_publish.py").read_text())
+          node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="_publish_one")
+          with tempfile.TemporaryDirectory() as d:
+              video=Path(d)/"bulletin.mp4"
+              video.write_bytes(b"mock")
+              video.with_name("media.json").write_text(json.dumps({"photo_credit":""}))
+              db=sqlite3.connect(":memory:")
+              db.row_factory=sqlite3.Row
+              row=db.execute("SELECT 'https://example.invalid/news' AS source_link, 'youtube_short' AS platform, 'Example Gets Tamil Dub' AS headline, 'Example' AS source, 'anime' AS category, 'pending' AS prior_status").fetchone()
+              def caption(item,**kw):
+                  assert script(item)["language"]=="ta"
+                  return "anime","dub","caption"
+              def publish(item,**kw):
+                  assert item["caption"]=="caption"
+                  return {"remote_id":"abcdefghijk","published":True}
+              env=dict(hashlib=hashlib,json=json,Path=Path,CONFIRMATION="mock",BEATS={"anime":("anime","anime"),"animation":("animation","animation")},render_bulletin=lambda *a:video,bulletin_text=caption,publish_verified_video=publish)
+              exec(compile(ast.Module(body=[node],type_ignores=[]),"<test>","exec"),env)
+              assert env["_publish_one"](row,Path(d),None)["published"]
+          print("SQLITE_ROW_NEWS_REGRESSION_PASS")
+          PY

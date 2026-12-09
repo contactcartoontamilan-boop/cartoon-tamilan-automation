@@ -28,8 +28,25 @@ def script(item, today=None):
     adapt=re.fullmatch(r"(.+?) (?:Anime Adaptation Announced|Gets (?:an? )?Anime Adaptation)[.!]?",headline,re.I)
     cast=re.fullmatch(r"(.+?) (?:Anime )?Announces (\d{1,2}) (?:Main )?Cast Members[.!]?",headline,re.I)
     trailer=re.fullmatch(r"(.+?) (?:Anime )?(?:Releases|Reveals|Unveils) (?:a |an )?(?:New )?(Trailer|Teaser)[.!]?",headline,re.I)
+    season=re.fullmatch(r"(.+?) Season ([1-9]\d?) (?:Announced|Confirmed)[.!]?",headline,re.I)
+    season_date=re.fullmatch(
+        rf"(.+?) Season ([1-9]\d?) (?:Premieres|Will Premiere|Debuts) on ({MONTH}) (\d{{1,2}})(?:,? (\d{{4}}))?[.!]?",headline,re.I)
     release=None
-    if premiere:
+    if season_date:
+        title,number,month,day,year=season_date.groups()
+        month=month.title()
+        date(int(year) if year else 2000,list(MONTHS).index(month)+1,int(day))
+        release=f"{int(day)} {MONTHS[month]}"+(f" {year}" if year else "")
+        heading=f"{title} — சீசன் {number}"
+        fact=f"சீசன் {number} வெளியீட்டுத் தேதி: {release}."
+        detail="இந்திய வெளியீடு மற்றும் டப்பிங் விவரங்கள் இந்தத் தலைப்பில் குறிப்பிடப்படவில்லை."
+        if not year:detail="வெளியீட்டு ஆண்டு குறிப்பிடப்படவில்லை. "+detail
+    elif season:
+        title,number=season.groups()
+        heading=f"{title} — சீசன் {number}"
+        fact=f"சீசன் {number} குறித்த அறிவிப்பு வெளியாகியுள்ளது."
+        detail="வெளியீட்டுத் தேதி மற்றும் டப்பிங் விவரங்கள் இந்தத் தலைப்பில் இல்லை."
+    elif premiere:
         title,month,day,year,provider=premiere.groups()
         month=month.title()
         # Validate month/day; February 29 without a year remains possible.
@@ -76,6 +93,11 @@ if __name__=="__main__":
     assert row["release_date"]=="27 டிசம்பர்" and "ஆண்டு" in row["facts"][1]
     row=script(dict(base,headline="Example Gets Tamil Dub"))
     assert "தமிழ் டப்பிங்" in row["heading"] and row["release_date"] is None
+    row=script(dict(base,headline="Example Season 2 Premieres on February 1, 2027"))
+    assert row["release_date"]=="1 பிப்ரவரி 2027" and "சீசன் 2" in row["heading"]
+    try:script(dict(base,headline="Example Season 2 Premieres on February 30, 2027"))
+    except ValueError:pass
+    else:raise AssertionError("Invalid date allowed")
     try:script(dict(base,headline="Example might premiere next year"))
     except ValueError:pass
     else:raise AssertionError("Unverified claim allowed")

@@ -133,7 +133,7 @@ def official_plan(photos):
     if len(chosen)==3:return chosen+[first]
     return chosen
 
-def permitted_photos(item,candidates):
+def permitted_photos(item,candidates,*,poster_only=False):
     from ct_v14_news_photos import _first_usable
     from ct_v15_creative_review import visual_signature
     result=[];seen=[];tried=set()
@@ -149,6 +149,7 @@ def permitted_photos(item,candidates):
         seen.append(sig);result.append((photo,r))
         if len(result)==8:break
     if synthetic_item(item) and not result:return []
+    if poster_only and result:return result
     try:official_plan(result)
     except ValueError:
         discover_hd(item,candidates)

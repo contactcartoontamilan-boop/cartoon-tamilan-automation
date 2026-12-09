@@ -23,9 +23,11 @@ if ! "$ROOT/venv/bin/python" -c 'import ctranslate2,sentencepiece; assert ctrans
 fi
 REV=645286f77168c1c18d75c1b3274c062eca6eca7b
 URL="https://huggingface.co/gn64/M2M100_418M_CTranslate2/resolve/$REV"
-HASH=d8f7c76ed2a5e0822be39f0a4f95a55eb19c78f4593ce609e2edbc2aea4d380a
+HASH=a1826980fc5c037e69c7ac94fcb56c03001a66f380eb71863cc0a3879e71421b
 if ! printf '%s  %s\n' "$HASH" "$ROOT/model/model.bin" | sha256sum -c --status; then
-    curl --fail --location --retry 2 --max-time 900 --max-filesize 550000000 --proto '=https' --proto-redir '=https' "$URL/model.bin" -o "$ROOT/model/model.bin.part"
+    if ! printf '%s  %s\n' "$HASH" "$ROOT/model/model.bin.part" | sha256sum -c --status 2>/dev/null; then
+        curl --fail --location --retry 2 --max-time 900 --max-filesize 550000000 --proto '=https' --proto-redir '=https' "$URL/model.bin" -o "$ROOT/model/model.bin.part"
+    fi
     printf '%s  %s\n' "$HASH" "$ROOT/model/model.bin.part" | sha256sum -c
     mv "$ROOT/model/model.bin.part" "$ROOT/model/model.bin"
 fi

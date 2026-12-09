@@ -130,6 +130,39 @@ def render(art,story,kind,size,design,target):
             "sha256":hashlib.sha256(target.read_bytes()).hexdigest(),"source_title":story["title"],
             "series":series,"episode":badge,"chapter":chapter,"art_crop_fraction":round(1-crop_ratio,3) if crop_ratio>=.9 else 0,
             "artwork_reused":True,"technical_gate":"pass","subjective_approval":False,"published":False}
+def news_matrix(folder):
+    from importlib.util import spec_from_file_location,module_from_spec
+    from contextlib import closing
+    import sqlite3
+    from ct_v22_official_visuals import official_records,permitted_photos,official_plan,POSTER,OTHER
+    from ct_v15_tamil_news import script
+    spec=spec_from_file_location("matrix_v30",BASE/"studio-v30.py")
+    studio=module_from_spec(spec);spec.loader.exec_module(studio)
+    results={name:{"template":name,"status":"hold_no_matching_approved_news"} for name in studio.LAYOUTS}
+    p=LIVE/"data/v14_news.sqlite3"
+    with closing(sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+        db.row_factory=sqlite3.Row
+        rows=db.execute("SELECT * FROM items ORDER BY published_at DESC LIMIT 40").fetchall()
+    attempted=set()
+    for row in rows:
+        item=dict(row)
+        kind=None
+        try:
+            item["tamil_script"]=script(item)
+            kind=studio.route(item)["template"]
+            if kind in attempted:continue
+            roles={r["role"] for r in official_records(item)}
+            if not (roles&POSTER and roles&OTHER):continue
+            attempted.add(kind)
+            plan=official_plan(permitted_photos(item,[]))
+            output=studio.render(item,plan,folder/"news"/kind)
+            results[kind]={"template":kind,"status":"draft_rendered","file":output["file"],
+                           "source_link":item["source_link"],"published":False}
+        except Exception as e:
+            if kind in attempted and results[kind]["status"]!="draft_rendered":
+                results[kind]={"template":kind,"status":"hold_render_error","error_type":type(e).__name__}
+    return results
+
 def main():
     from PIL import Image,ImageOps
     a=read(BASE/"activation-report.json")
@@ -155,6 +188,10 @@ def main():
     result["passed"]=sum(r["technical_gate"]=="pass" for r in result["results"])
     result["unique_render_hashes"]=len({r["sha256"] for r in result["results"] if "sha256" in r})
     result["held"]=result["expected"]-result["passed"]
+    try:
+        result["news_designs"]=news_matrix(folder)
+    except Exception as e:
+        result["news_designs"]={"status":"hold","error_type":type(e).__name__}
     result["finished_at"]=utc()
     report=folder/"report.json";report.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
     archive=BASE/"Story_10_Designs.zip"
@@ -163,6 +200,9 @@ def main():
         z.write(report,"report.json")
         for row in result["results"]:
             if row["technical_gate"]=="pass":
+                file=Path(row["file"]);z.write(file,str(file.relative_to(folder)))
+        for row in result["news_designs"].values():
+            if isinstance(row,dict) and row.get("status")=="draft_rendered":
                 file=Path(row["file"]);z.write(file,str(file.relative_to(folder)))
     os.replace(temporary,archive)
     print(json.dumps({"status":"DESIGN_MATRIX_FINISHED","expected":result["expected"],"passed":result["passed"],

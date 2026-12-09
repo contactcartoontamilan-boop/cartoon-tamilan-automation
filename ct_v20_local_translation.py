@@ -13,7 +13,7 @@ import unicodedata
 STACK=Path.home()/"ct-ai/free-stack/translation"
 MODEL=STACK/"model"
 REVISION="645286f77168c1c18d75c1b3274c062eca6eca7b"
-MODEL_SHA="d8f7c76ed2a5e0822be39f0a4f95a55eb19c78f4593ce609e2edbc2aea4d380a"
+MODEL_SHA="a1826980fc5c037e69c7ac94fcb56c03001a66f380eb71863cc0a3879e71421b"
 SAMPLES={"en":"Episode 10 will be released on December 16.",
          "zh":"第10集将于12月16日播出。",
          "ja":"第10話は12月16日に放送されます。"}

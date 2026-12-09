@@ -250,6 +250,121 @@ def render_artwork(source, title, target, size, *, hint="", label="ORIGINAL TAMI
             "source_text_free_not_automatically_verified":True,
             "requires_visual_and_rights_review":True}
 
+
+# Story-design candidate: use complete source identity, not the 85-char
+# legacy headline. Keep the existing renderer for other call sites.
+STORY_DESIGNS=("cinema","romance","action","fantasy","mystery","scifi","comic","episode","spotlight","premiere")
+def render_story_design(source,story,target,size,kind,design):
+    from ct_v14_episode_cards import episode_labels
+    from ct_v15_editorial import identity
+    require_tamil_shaping()
+    w,h=size
+    if not 0<=design<10:raise ValueError("Unknown design")
+    series,badge=episode_labels(story)
+    series,chapter,number=identity(series,story.get("title"),story.get("episode_number"))
+    if not number:
+        m=re.search(r"\d+",badge)
+        number=m.group(0) if m else ""
+    short=series.split(":",1)[0].strip() or series
+    if short.endswith(("…","...")):raise ValueError("Truncated source series")
+    name=STORY_DESIGNS[design]
+    ink,accent,_=THEMES[theme_for(series)]
+    paths=faces(False)
+    with Image.open(source) as raw:art=ImageOps.exif_transpose(raw).convert("RGB")
+    if min(art.size)<320:raise ValueError("Low resolution source")
+    # Full source image is retained; no blind face cropping or fictitious scenes.
+    m=max(24,round(min(w,h)*.045))
+    tall=h/w>1.55
+    safe_top=round(h*.085) if tall else m
+    safe_bottom=round(h*.80) if tall else h-m
+    safe_right=round(w*.83) if tall else w-m
+    # Ten design geometries with independent hierarchy and framing.
+    # On vertical formats avoid narrow side columns with long Tamil titles.
+    side=w>=h and design in (1,2,4,5,8,9)
+    above=design in (2,3,6,7,9)
+    if side:
+        split=round(w*(.47 if design in (1,4,8) else .53))
+        if design in (1,4,8):
+            ar=(0,0,split,h);tr=(split+m,safe_top,safe_right,safe_bottom)
+        else:
+            ar=(split,0,w,h);tr=(m,safe_top,split-m,safe_bottom)
+    else:
+        available=safe_bottom-safe_top
+        natural=round(w*art.height/art.width)
+        ah=max(130,min(natural,round(available*(.46+(.035*(design%4))))))
+        # Image meets copy directly; no large blurred gap between them.
+        if above:
+            ar=(0,safe_bottom-ah,w,safe_bottom)
+            tr=(m,safe_top,safe_right,safe_bottom-ah-m)
+        else:
+            ar=(0,safe_top,w,safe_top+ah)
+            tr=(m,safe_top+ah+m,safe_right,safe_bottom)
+    ax,ay,bx,by=ar
+    hero=ImageOps.contain(art,(bx-ax,by-ay),Image.Resampling.LANCZOS)
+    hx=ax+(bx-ax-hero.width)//2;hy=ay+(by-ay-hero.height)//2
+    bg=Image.new("RGBA",(w,h),ink)
+    # Sharp artwork foreground, with small edge-matched ambient background.
+    ambient=ImageOps.fit(art,(bx-ax,by-ay)).filter(ImageFilter.GaussianBlur(max(8,w//45)))
+    ambient=ImageEnhance.Brightness(ambient).enhance(.35)
+    bg.paste(ambient,(ax,ay));bg.paste(hero,(hx,hy))
+    d=ImageDraw.Draw(bg)
+    if design in (2,5,6,9):
+        d.rectangle((ax,ay,bx-1,by-1),outline=accent,width=max(3,m//10))
+    elif design in (1,4,8):
+        d.line((ax,by-2,bx-1,by-2),fill=accent,width=max(3,m//7))
+    x,y,x2,y2=tr;tw=x2-x;th=y2-y
+    if tw<210 or th<130:raise ValueError("Insufficient text area")
+    cta="LINK IN BIO" if kind.startswith("instagram") else "CartoonTamilan.in"
+    if kind=="youtube_thumbnail":cta="FULL EPISODE"
+    small=max(20,round(min(w,h)*.032))
+    def layer(s,frac,pts,lines,color,minp=18):
+        return block(s,paths,tw,max(24,round(th*frac)),pts,lines,color=color,min_pts=minp)[0]
+    brand=layer("CARTOON TAMILAN",.15,small,1,accent)
+    ep=layer("EPISODE "+number if number else badge,.19,small+8,1,accent)
+    main=layer(short,.42,max(32,round(min(w,h)*.085)),3,"white",24)
+    foot=layer(cta,.16,small,2,"white")
+    extra=None
+    if chapter and chapter!=short and not chapter.endswith(("…","...")):
+        try:extra=layer(chapter,.25,small+6,3,"white",22)
+        except ValueError:pass
+    layers=[brand,ep,main,foot] if design in (0,3,6,9) else [brand,main,ep,foot]
+    if extra is not None:layers.insert(-1,extra)
+    gap=max(6,m//5)
+    def height():return sum(z.height for z in layers)+gap*(len(layers)-1)
+    if height()>th and extra is not None:
+        layers=[z for z in layers if z is not extra];extra=None
+    if height()>th:raise ValueError("Text exceeds safe area")
+    # Distinct alignment and hierarchy; no truncation, no overlapping layers.
+    boxes=[]
+    for z in layers:
+        xx=x if design not in (3,6,8) else x+(tw-z.width)//2
+        if xx<x or xx+z.width>x2 or y+z.height>y2:raise ValueError("Unsafe typography")
+        bg.alpha_composite(z,(xx,y));boxes.append([xx,y,xx+z.width,y+z.height]);y+=z.height+gap
+    p=Path(target);p.parent.mkdir(parents=True,exist_ok=True)
+    bg.convert("RGB").save(p,"JPEG",quality=94,subsampling=0)
+    with Image.open(p) as im:
+        if im.size!=(w,h):raise ValueError("Wrong dimensions")
+        im.verify()
+    return {"file":str(p),"size":[w,h],"design":name,"series":series,"display_series":short,
+            "chapter":chapter,"chapter_shown":extra is not None,"episode":number,
+            "artwork_bbox":[hx,hy,hx+hero.width,hy+hero.height],"text_boxes":boxes,
+            "art_source":str(source),"original_art_reused":True,
+            "episode_specific_art_verified":False,"visual_quality_approved":False,"published":False}
+
+def render_story_pack(source,story,outdir,variants=None):
+    from ctos.creative import SIZES,clean_source
+    import json
+    source=clean_source(source);out=Path(outdir);out.mkdir(parents=True,exist_ok=True)
+    seed=hashlib.sha256(story["link"].encode()).digest()[0]
+    assets={}
+    for kind in variants or SIZES:
+        design=(seed+list(SIZES).index(kind))%10
+        assets[kind]=render_story_design(source,story,out/(kind+".jpg"),SIZES[kind],kind,design)
+    result={"assets":assets,"art_source":str(source),"art_provenance_needs_review":True,
+            "original_model_generated":False,"genre_hint":"source_title"}
+    (out/"render_manifest.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
+    return result
+
 if __name__=="__main__":
     import argparse
     p=argparse.ArgumentParser(description=__doc__)

@@ -1,0 +1,17 @@
+name: V21 creative renderer regression
+on:
+  push:
+    branches: [feature/v14-verified-media-lifecycle]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  creative:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m py_compile ct_v15_news_motion.py ct_v15_visual.py ct_v14_hourly_media.py ct_v15_sound.py ct_v14_news_media.py
+      - run: python3 .github/tests/creative_quality.py

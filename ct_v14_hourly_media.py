@@ -25,6 +25,7 @@ from ct_v14_episode_cards import (REEL_DESCRIPTION, REEL_OUTRO,
 from ct_v14_open_generative_ai import episode_scenes, scene_brief, supports_chapter
 from ct_multimedia import generate_image, generate_video, generate_voice
 from ctos.creative import render_pack
+from ct_v15_editorial import story_caption
 from ctos.platforms import PLATFORM_IMAGE
 from ctos.qa import validate_assets
 from v12_story_reader import owned_story_url
@@ -778,30 +779,18 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 "youtube_full_episode_subtitles_file": str(
                     Path(long_rel).with_name("subtitles.srt")
                 ),
-                "youtube_full_episode_caption": (
-                    f"{title} | Full Tamil Story Episode {episode_number or ''}\n\n"
-                    f"இந்த வீடியோவில் இந்தத் தொடரின் Episode {episode_number or ''} முழு தமிழ் கதை narration உள்ளது.\n"
-                    f"முழுக் கதையைப் படிக்க: {episode_url}\n"
-                    f"Full episode video: CartoonTamilan Official YouTube Channel\n"
-                    "Original Tamil stories and anime-style fiction from CartoonTamilan.in.\n\n"
-                    "#TamilStories #TamilStory #TamilAnime #CartoonTamilan"
-                ),
-                "reel_caption": (
-                    f"{title} | Episode {episode_number} | Tamil Story Reel\n\n"
-                    f"{REEL_DESCRIPTION}\n{story_url}\n\n"
-                    "#TamilStories #TamilReels #TamilAnime #CartoonTamilan"
-                ),
-                "instagram_video_caption": (
-                    f"{title} | Tamil Story Video\n\n"
-                    f"முழுக் கதையைப் படிக்க: {story_url}\n"
-                    "முழு வீடியோவைப் பார்க்க: CartoonTamilan Official YouTube Channel\n"
-                    "#TamilStories #TamilAnime #CartoonTamilan"
-                ),
-                "youtube_short_caption": (
-                    f"{title} | Episode {episode_number or ''} | Tamil Story Short\n\n"
-                    f"{REEL_DESCRIPTION}\n{story_url}\n"
-                    "#TamilStories #YouTubeShorts #TamilStory"
-                ),
+                "youtube_full_episode_caption": story_caption(
+                    series_title, title, episode_number, episode_url,
+                    chapter=full_episode_chapter, platform="youtube_full_episode"),
+                "reel_caption": story_caption(
+                    series_title, title, episode_number, story_url,
+                    chapter=chapter, platform="instagram_reel"),
+                "instagram_video_caption": story_caption(
+                    series_title, title, episode_number, story_url,
+                    chapter=chapter, platform="instagram_video"),
+                "youtube_short_caption": story_caption(
+                    series_title, title, episode_number, story_url,
+                    chapter=chapter, platform="youtube_short"),
                 "voice_file": str(Path(video_rel).with_name("narration.wav")) if voiced else None,
                 "source_text_chars": len(chapter),
                 "youtube_full_episode_source_episode": episode_number,

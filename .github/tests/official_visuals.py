@@ -6,10 +6,10 @@ class SourcePhotoUnavailable(ValueError):pass
 fake=types.ModuleType("ct_v14_news_photos")
 fake.SourcePhotoUnavailable=SourcePhotoUnavailable
 fake._web=lambda u:isinstance(u,str) and u.startswith("https://")
-fake._first_usable=lambda rows,tried:(rows[0]["url"],rows[0])
+fake._first_usable=lambda rows,tried:(types.SimpleNamespace(url=rows[0]["url"],size=(1920,1080)),rows[0])
 sys.modules[fake.__name__]=fake
 sig=types.ModuleType("ct_v15_creative_review")
-sig.visual_signature=lambda photo:0 if "poster" in photo else (1<<32)-1
+sig.visual_signature=lambda photo:0 if "poster" in photo.url else (1<<32)-1
 sys.modules[sig.__name__]=sig
 from ct_v22_official_visuals import official_records,official_plan,permitted_photos,cached_official
 item={"source_link":"https://official.example/update"}
@@ -37,5 +37,14 @@ with tempfile.TemporaryDirectory() as d:
     assert not cached_official(item,manifest)
     manifest["slides"][1]["kind"]="licensed_source_photo"
     p.write_text("{}")
+    assert not cached_official(item,manifest)
+    library=Path(d)/"series.json"
+    os.environ["CT_V22_SERIES_HD_LIBRARY"]=str(library)
+    item["tamil_script"]={"title":"Example Anime"}
+    library.write_text(json.dumps({"series-a":{"all_series_updates":True,"titles":["Example Anime"],"assets":[row("poster"),row("official_still")]}}))
+    assert len(permitted_photos(item,[]))==2
+    assert cached_official(item,manifest)
+    item["tamil_script"]={"title":"Another Anime"}
+    assert not official_records(item)
     assert not cached_official(item,manifest)
 print("OFFICIAL_POSTER_FIRST_AND_NO_AI_FALLBACK_PASS")

@@ -143,23 +143,48 @@ print("NARRATED_NEWS_TECHNICAL_SMOKE_PASS")
         if not modified.issubset(allowed):raise ValueError("Unexpected local changes")
         patch=out/"local-changes.patch"
         patch.write_bytes(subprocess.check_output(["git","-C",str(live),"diff","--binary","HEAD"],timeout=30))
-        # Validate against the exact pinned release without touching live worktree.
+        # Record legacy cleanup even if patch validation later fails.
+        cron=subprocess.run(["crontab","-l"],capture_output=True,text=True,timeout=10)
+        if cron.returncode not in (0,1) or (cron.returncode==1 and "no crontab" not in cron.stderr.lower()):
+            raise RuntimeError("Cannot read cron")
+        entries=sum("ct-media-cleanup.py" in x or "ct-news-cleanup.py" in x for x in cron.stdout.splitlines() if not x.lstrip().startswith("#"))
+        report["legacy_cleanup_entries"]=entries
+        save()
         dest=out/"candidate"
+        outcomes={}
+        report["migration_files"]=outcomes
         try:
             command(["git","-C",live,"worktree","add","--detach",dest,a.commit],"migration.log",120)
-            if patch.stat().st_size:
-                command(["git","-C",dest,"apply","--3way","--index",patch],"migration-apply.log",120)
+            # Check each local patch independently. Some fixes may already exist
+            # in the candidate; never apply them twice or discard unknown edits.
+            for filename in sorted(modified):
+                local_patch=out/(filename+".patch")
+                local_patch.write_bytes(subprocess.check_output(["git","-C",str(live),"diff","--binary","HEAD","--",filename],timeout=30))
+                if not local_patch.stat().st_size:
+                    outcomes[filename]="empty";continue
+                reverse=subprocess.run(["git","-C",str(dest),"apply","--reverse","--check",str(local_patch)],
+                    capture_output=True,timeout=60)
+                if reverse.returncode==0:
+                    outcomes[filename]="already_present"
+                    save()
+                    continue
+                try:
+                    command(["git","-C",dest,"apply","--3way","--index",local_patch],filename+".apply.log",120)
+                    outcomes[filename]="merged"
+                except (RuntimeError,subprocess.SubprocessError):
+                    outcomes[filename]="conflict_or_apply_error"
+                    # Keep exact stage logs and the local patch private. The
+                    # original production tree remains unchanged.
+                    save()
+                    raise RuntimeError("Local patch needs reconciliation")
+                save()
             command(["git","-C",dest,"diff","--cached","--check"],"migration-check.log")
             for f in dest.rglob("*.py"):
                 compile(f.read_bytes(),str(f),"exec")
         finally:
             if dest.exists():
                 subprocess.run(["git","-C",str(live),"worktree","remove","--force",str(dest)],capture_output=True,timeout=120)
-        cron=subprocess.run(["crontab","-l"],capture_output=True,text=True,timeout=10)
-        if cron.returncode not in (0,1):raise RuntimeError("Cannot read cron")
-        entries=sum("ct-media-cleanup.py" in x or "ct-news-cleanup.py" in x for x in cron.stdout.splitlines() if not x.lstrip().startswith("#"))
-        report["legacy_cleanup_entries"]=entries
-        return {"local_changes_preserved":len(modified),"patch_compatible":True,"live_unchanged":True}
+        return {"local_changes_preserved":len(modified),"patch_compatible":True,"live_unchanged":True,"files":outcomes}
     stage("migration_candidate",migration)
     report["ready_for_deployment_review"]=all(s["status"]=="pass" for s in report["stages"].values()) and report.get("legacy_cleanup_entries")==0
     report["finished_at"]=datetime.now(timezone.utc).isoformat()

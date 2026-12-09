@@ -27,6 +27,7 @@ jobs:
         run: |
           python3 ct_v15_editorial.py
           python3 ct_v15_tamil_news.py
+          python3 ct_v15_migration_guard.py
       - name: Check platform separation and release wiring
         run: |
           python3 - <<'PY'

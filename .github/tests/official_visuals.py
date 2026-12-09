@@ -47,4 +47,20 @@ with tempfile.TemporaryDirectory() as d:
     item["tamil_script"]={"title":"Another Anime"}
     assert not official_records(item)
     assert not cached_official(item,manifest)
+    item["tamil_script"]={"title":"Example Anime"}
+    related=dict(row("licensed_character_art"),official_source=False,identity_verified=True,editorial_design_allowed=True)
+    still=row("official_still")
+    library.write_text(json.dumps({"series-a":{"all_series_updates":True,"titles":["Example Anime"],"assets":[related,still]}}))
+    sig.visual_signature=lambda photo:0 if "licensed_character_art" in photo.url else (1<<32)-1
+    photos=permitted_photos(item,[])
+    fallback=official_plan(photos)
+    assert len(fallback)==4 and fallback[0][1]["role"]=="licensed_character_art"
+    manifest={"slides":[dict(meta,kind="licensed_source_photo",approved_url=meta["url"],editorial_visual_label="series_reference") for _,meta in fallback]}
+    assert cached_official(item,manifest)
+    manifest["slides"][0]["editorial_visual_label"]="poster"
+    assert not cached_official(item,manifest)
+    related["editorial_design_allowed"]=False
+    library.write_text(json.dumps({"series-a":{"all_series_updates":True,"titles":["Example Anime"],"assets":[related,still]}}))
+    assert len(official_records(item))==1
 print("OFFICIAL_POSTER_FIRST_AND_NO_AI_FALLBACK_PASS")
+print("LICENSED_SAME_SERIES_REFERENCE_FALLBACK_PASS")

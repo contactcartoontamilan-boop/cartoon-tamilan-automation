@@ -38,7 +38,8 @@ ALLOWED={"ct_v14_news_publish.py","ct_v14_operations.py","ct_v15_control_plane.p
          "ct_v20_intelligence.py","ct_v20_audience_collect.py","ct_v20_youtube_recovery.py",
          "ct_v20_local_translation.py","ct_v20_live_audit.py","ct_v15_tamil_news.py",
          "ct_v14_hourly_media.py","ct_v15_auto_scenes.py","ct_v15_editorial.py",
-         "ct_v15_visual.py","ct_v15_music_library.py","ct_v14_news_media.py"}
+         "ct_v15_visual.py","ct_v15_music_library.py","ct_v14_news_media.py",
+         "ct_v15_news_motion.py","ct_v15_sound.py","ct_v22_official_visuals.py"}
 
 def utc():return datetime.now(timezone.utc)
 def read(p):
@@ -100,7 +101,7 @@ def changed_runtime(old,new):
         if name in ALLOWED:
             if kind not in {"A","M"}:raise ValueError("Runtime deletion or rename")
             result.append((kind,name))
-        elif name.startswith(".github/") or name.startswith("ct_v20_") and name.endswith(("_install.sh","_controller.py")) or name in {"ct_v15_master_setup.sh","ct_v20_integrate_live.py"}:
+        elif name.startswith(".github/") or name.startswith("ct_v20_") and name.endswith(("_install.sh","_controller.py")) or name in {"ct_v15_master_setup.sh","ct_v20_integrate_live.py","ct_v21_creative_controller.py","ct_v22_live_controller.py"}:
             continue
         else:
             raise ValueError("New runtime path requires explicit review: "+name)

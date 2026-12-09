@@ -25,7 +25,8 @@ def permitted_photos(item,candidates):
     """
     path=Path(os.getenv("CT_V15_NEWS_PHOTO_RIGHTS","data/v15_news_photo_rights.json"))
     try:
-        permitted=json.loads(path.read_text()).get(item["source_link"],{})
+        register=json.loads(path.read_text())
+        permitted=register.get(item["source_link"],{}) if isinstance(register,dict) else {}
     except (OSError,ValueError,TypeError):
         return []
     if not isinstance(permitted,dict) or not permitted:return []

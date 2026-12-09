@@ -57,8 +57,13 @@ def build_one(story, base, approval=None, art_mode="cover", art_style="anime",
         art = get_art(story["link"], backend=art_mode, style=art_style,
                       output=folder / "ai_original_art.png")
     title = poster_headline(story["title"], limit=85)
-    assets = (renderer or render_pack)(
-        art["path"], title, folder / "media", story_url=story["link"])
+    import os
+    if renderer is None and os.getenv("CT_STORY_DESIGN_STUDIO") == "true":
+        from ct_v15_visual import render_story_pack
+        assets = render_story_pack(art["path"], story, folder / "media")
+    else:
+        assets = (renderer or render_pack)(
+            art["path"], title, folder / "media", story_url=story["link"])
     relative = {kind: _relative(row["file"], folder)
                 for kind, row in assets["assets"].items()}
     audit = validate_assets(folder, relative)

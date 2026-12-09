@@ -29,19 +29,33 @@ DESIGNS=[
 ]
 def utc():return datetime.now(timezone.utc).isoformat()
 def read(p):return json.loads(p.read_text(encoding="utf-8"))
-def source_bundle():
+def source_bundle(base=None):
+    base=Path(base or BASE).resolve()
     candidates=[]
-    for folder in BASE.glob("all-platform-sample-*"):
-        for p in folder.glob("story/*/manifest.json"):
+    for folder in base.glob("all-platform-sample-*"):
+        work=(folder/"story").resolve()
+        if not work.is_dir() or not work.is_relative_to(base):continue
+        # Pipeline writes story/<date>/<story-key>/manifest.json.
+        # Prefer the recorded manifest paths rather than assuming nesting.
+        paths=set(work.glob("*/manifest.json")) | set(work.glob("*/*/manifest.json"))
+        try:
+            preview=read(work/"image_post_preview.json")
+            for name in preview.get("story_manifests",[]):
+                if isinstance(name,str):paths.add(work/name)
+        except (OSError,ValueError,TypeError):pass
+        for p in paths:
             try:
+                p=p.resolve(strict=True)
+                if not p.is_relative_to(work) or not p.is_file():continue
                 m=read(p)
                 art=(p.parent/m["source_artwork"]).resolve(strict=True)
-                if not art.is_relative_to(p.parent.resolve()) or not art.is_file():continue
+                if not art.is_relative_to(p.parent) or not art.is_file():continue
+                if art.suffix.lower() not in {".jpg",".jpeg",".png",".webp"}:continue
                 if m.get("published") is not False:continue
                 if not m.get("story",{}).get("title"):continue
                 candidates.append((p.stat().st_mtime,p,m,art))
             except (OSError,ValueError,KeyError,TypeError):continue
-    if not candidates:raise ValueError("No original sample artwork manifest found")
+    if not candidates:raise ValueError("No original artwork in recorded sample manifests or dated story directories")
     return max(candidates,key=lambda v:v[0])[1:]
 def labels(story):
     from ct_v14_episode_cards import episode_labels,readable
@@ -227,7 +241,24 @@ def main():
 def self_test():
     assert len(DESIGNS)==10 and len({d[0] for d in DESIGNS})==10
     assert {d[4] for d in DESIGNS}=={"stack","split","frame"}
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp)
+        work=base/"all-platform-sample-regression"/"story"
+        dated=work/"2026-12-09"/"episode-test"
+        dated.mkdir(parents=True)
+        art=dated/"original.png";art.write_bytes(b"fixture")
+        manifest=dated/"manifest.json"
+        manifest.write_text(json.dumps({"source_artwork":"original.png","story":{"title":"fixture"},"published":False}))
+        assert source_bundle(base)[2]==art.resolve()
+        (work/"image_post_preview.json").write_text(json.dumps({"story_manifests":["2026-12-09/episode-test/manifest.json"]}))
+        assert source_bundle(base)[0]==manifest.resolve()
+        manifest.write_text(json.dumps({"source_artwork":"../../../outside.png","story":{"title":"fixture"},"published":False}))
+        (work.parent/"outside.png").write_bytes(b"fixture")
+        try:source_bundle(base)
+        except ValueError:pass
+        else:raise AssertionError("Escaping artwork accepted")
     print("DESIGN_MATRIX_CONFIG_PASS")
+    print("DATED_MANIFEST_REGRESSION_PASS")
 if __name__=="__main__":
     os.umask(0o077)
     p=argparse.ArgumentParser();p.add_argument("--self-test",action="store_true")

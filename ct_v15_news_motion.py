@@ -18,7 +18,7 @@ from ct_v15_creative_review import visual_signature,probe
 SIZE=(1080,1920)
 PALETTES=(("#101e35","#63e6d8"),("#28172f","#ffc27d"),("#182335","#b9caff"),("#162a24","#f9db85"))
 
-from ct_v22_official_visuals import permitted_photos, official_plan, synthetic_item
+from ct_v22_official_visuals import permitted_photos, official_plan, synthetic_item, POSTER
 
 def layout(item,index,photo,credit,work):
     w,h=SIZE
@@ -99,13 +99,16 @@ def motion_bulletin(item,photos,work,seconds,*,narration_boundaries=None):
         disk_guard(work)
         photo,meta=plan[i]
         credit=str(meta.get("credit") or item["source"])
-        back,front,cover=layout(item,i,photo,credit,work)
+        reference=photo is not None and meta.get("role") not in POSTER
+        display_credit=("தொடரின் குறிப்புப் படம் / "+credit) if reference else credit
+        back,front,cover=layout(item,i,photo,display_credit,work)
         if i==0:cover.save(work/"cover.jpg",quality=94)
         provenance.append({"kind":"licensed_source_photo" if photo is not None else "synthetic_test_graphic",
             "credit":credit if photo is not None else "",
             "url":urlsplit(meta.get("url",""))._replace(query="",fragment="").geturl(),
             "permission":meta.get("permission",""),"approved_url":meta.get("url",""),
-            "role":meta.get("role"),"series_id":meta.get("series_id"),"source_reference":meta.get("source_reference")})
+            "role":meta.get("role"),"series_id":meta.get("series_id"),"source_reference":meta.get("source_reference"),
+            "editorial_visual_label":"series_reference" if reference else "poster"})
         n=(narration_boundaries[i+1]-narration_boundaries[i] if narration_boundaries is not None else frames*(i+1)//4-frames*i//4)
         clip=work/f"slide-{i}.mp4"
         # gentle camera push + left/right text entrance; always settles inside safe margins.

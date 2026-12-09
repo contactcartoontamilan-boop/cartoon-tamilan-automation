@@ -158,6 +158,28 @@ def tick():
 def install():
     path=Path(__file__).resolve()
     if not path.is_relative_to(BASE.resolve()):raise ValueError("Install in master directory")
+    # Scope the existing controller change to recognizing this non-runtime utility.
+    # Reject unknown controller versions; do not weaken runtime validation.
+    controller=BASE/"production-controller.py"
+    expected=subprocess.check_output(["git","-C",str(LIVE),"show","ae16984f16f429fa4c0702444ece6bc8f63e05be:ct_v20_production_controller.py"],timeout=30)
+    desired=subprocess.check_output(["git","-C",str(LIVE),"show","fa6bc089cce4704027a63db78ee0ba1d53d43405:ct_v20_production_controller.py"],timeout=30)
+    old=controller.read_bytes()
+    marker=b'"ct_v21_creative_controller.py","ct_v22_live_controller.py"}'
+    if old!=desired:
+        if old!=expected or expected.count(marker)!=1 or expected.replace(marker,b'"ct_v21_creative_controller.py","ct_v22_live_controller.py","ct_v23_studio_verifier.py"}',1)!=desired:
+            raise ValueError("Unexpected controller revision; no cron changes")
+        compile(desired,str(controller),"exec")
+        with (BASE/"production-controller.lock").open("a") as ctl:
+            fcntl.flock(ctl,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            if controller.read_bytes()!=old:raise ValueError("Concurrent controller change")
+            backup=BASE/("studio-controller-backup-"+utc().strftime("%Y%m%dT%H%M%S%fZ")+".py")
+            backup.write_bytes(old)
+            fd,tmp=tempfile.mkstemp(prefix="studio-controller-",dir=BASE)
+            try:
+                with os.fdopen(fd,"wb") as out:out.write(desired)
+                os.replace(tmp,controller)
+            finally:
+                if os.path.exists(tmp):os.unlink(tmp)
     before=subprocess.check_output(["crontab","-l"],text=True,timeout=15)
     lines=[l for l in before.splitlines() if l.strip() and not l.lstrip().startswith("#")]
     if sum("ct-v20-live-scheduler.py" in l for l in lines)!=1:raise ValueError("Expected one live publisher")

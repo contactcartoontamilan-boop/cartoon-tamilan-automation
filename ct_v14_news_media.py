@@ -19,7 +19,7 @@ from ct_v14_news_photos import source_photo
 EDITORIAL = os.getenv("CT_V15_VISUAL_PROFILE") == "editorial"
 MOTION = os.getenv("CT_V15_NEWS_MOTION", "").lower() == "true"
 TAMIL_NEWS = MOTION and os.getenv("CT_V15_TAMIL_NEWS", "").lower() == "true"
-FORMAT = "source-motion-tamil-voice-v15" if TAMIL_NEWS else "source-motion-four-v15" if MOTION else "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
+FORMAT = "source-motion-tamil-illustrated-v21" if TAMIL_NEWS else "source-motion-four-v15" if MOTION else "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
 
 BEATS = {"anime": ("அனிமே", "AnimeNews"), "donghua": ("டோங்ஹுவா", "DonghuaNews"),
          "animation": ("அனிமேஷன்", "AnimationNews")}

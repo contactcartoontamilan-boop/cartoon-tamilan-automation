@@ -189,6 +189,12 @@ def build(root,operations,stack=None,now=None):
                 "status":"draft_only","scope":"supported headline facts"})
         except (KeyError,ValueError,TypeError):
             news.append({"source_link":item["source_link"],"status":"hold_unsupported_translation"})
+    translation=read(stack/"free-stack/translation/translation-report.json",{})
+    if not isinstance(translation,dict):translation={}
+    translation_summary={"status":translation.get("status","not_tested"),
+                         "checked_at":translation.get("checked_at"),
+                         "draft_count":len(translation.get("drafts",[])),
+                         "publish_approved":False}
     storage=operations.get("storage",{})
     health={"storage":storage,"queue":operations.get("story_queue",{}),
             "youtube_cooldown_hours":operations.get("youtube_cooldown_remaining_hours"),
@@ -204,7 +210,7 @@ def build(root,operations,stack=None,now=None):
               "character_memory":module("registry_checked" if chars["references"] else "hold_no_references",**chars),
               "voice_director":module("glossary_ready",voice="local Tamil female",speed=1.3,asr=quality["tests"].get("tamil_asr_sample"),emotion_control_verified=False),
               "music_intelligence":module("registered_tracks" if music["eligible_registered_tracks"] else "original_fallback",**music),
-              "tamil_language":module("rules_ready",glossary=GLOSSARY,drafts=news,full_translation_verified=False),
+              "tamil_language":module("rules_ready",glossary=GLOSSARY,drafts=news,full_translation_verified=False,local_translation=translation_summary),
               "seo_expert":module("draft_metadata_rules",news_titles=[fit(x["heading"],100) for x in news if x.get("heading")],website_traffic=operations.get("traffic",{})),
               "ab_testing":module("evidence_review" if ab else "hold_no_experiments",experiments=ab,auto_apply=False),
               "quality_copyright":module("technical_report_only",**quality),

@@ -97,6 +97,12 @@ def layout(item,index,photo,credit,work):
         ("செய்தி வெளியான நேரம்",stamp.strftime("%d %b %Y  %H:%M IST")),
         ("மேலும் தகவல்களுக்கு","CartoonTamilan.in"),
     ]
+    if item.get("tamil_script"):
+        script = item["tamil_script"]
+        sections = [(category+" செய்தி",script["heading"]),
+                    ("முக்கிய தகவல்",script["facts"][0]),
+                    ("கூடுதல் தகவல்",script["facts"][1]),
+                    ("அதிகாரப்பூர்வ மூலம்",script["source"]+" / CartoonTamilan.in")]
     heading,value=sections[index]
     y=add(heading,80,1180,780,110,42,2,accent)+25
     y=add(value,80,y,780,330,74 if index!=0 else 60,4,"#ffffff",index==0)+22
@@ -109,10 +115,14 @@ def layout(item,index,photo,credit,work):
     cover=Image.alpha_composite(background.convert("RGBA"),layer).convert("RGB")
     return back,foreground,cover
 
-def motion_bulletin(item,photos,work,seconds):
+def motion_bulletin(item,photos,work,seconds,*,narration_boundaries=None):
     work=Path(work)
     disk_guard(work)
     frames=max(4,round(seconds*24))
+    if narration_boundaries is not None:
+        if len(narration_boundaries)!=5 or narration_boundaries[0]!=0 or any(b<=a for a,b in zip(narration_boundaries,narration_boundaries[1:])):
+            raise ValueError("Invalid narration timeline")
+        frames=narration_boundaries[-1]
     clips=[]; provenance=[]
     for i in range(4):
         disk_guard(work)
@@ -124,7 +134,7 @@ def motion_bulletin(item,photos,work,seconds):
             "credit":credit if photo is not None else "",
             "url":urlsplit(meta.get("url",""))._replace(query="",fragment="").geturl(),
             "permission":meta.get("permission","")})
-        n=frames*(i+1)//4-frames*i//4
+        n=(narration_boundaries[i+1]-narration_boundaries[i] if narration_boundaries is not None else frames*(i+1)//4-frames*i//4)
         clip=work/f"slide-{i}.mp4"
         # gentle camera push + left/right text entrance; always settles inside safe margins.
         x="if(lt(t,0.45),-40*(1-t/0.45),0)" if i%2==0 else "if(lt(t,0.45),40*(1-t/0.45),0)"
@@ -138,10 +148,17 @@ def motion_bulletin(item,photos,work,seconds):
         clips.append("file '"+clip.name+"'")
     listing=work/"slides.txt";listing.write_text("\n".join(clips)+"\n")
     target=work/"bulletin.mp4"
-    subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-f","concat","-safe","1","-i",str(listing),
-        "-i",str(work/"instrumental.wav"),"-map","0:v:0","-map","1:a:0","-c:v","copy",
-        "-af","loudnorm=I=-16:TP=-2:LRA=8","-c:a","aac","-ar","48000","-ac","2","-b:a","128k",
-        "-t",str(frames/24),"-movflags","+faststart",str(target)],check=True,timeout=120,capture_output=True)
+    mux=["ffmpeg","-nostdin","-v","error","-y","-f","concat","-safe","1","-i",str(listing)]
+    if narration_boundaries is not None:
+        mux += ["-i",str(work/"narration.wav"),"-stream_loop","-1","-i",str(work/"instrumental.wav"),
+                "-filter_complex_threads","1","-filter_complex",
+                "[1:a]aresample=48000,aformat=channel_layouts=stereo[voice];[2:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.18[bed];[voice][bed]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-2:LRA=8[a]",
+                "-map","0:v:0","-map","[a]"]
+    else:
+        mux += ["-i",str(work/"instrumental.wav"),"-map","0:v:0","-map","1:a:0","-af","loudnorm=I=-16:TP=-2:LRA=8"]
+    mux += ["-c:v","copy","-c:a","aac","-ar","48000","-ac","2","-b:a","128k",
+            "-t",str(frames/24),"-movflags","+faststart",str(target)]
+    subprocess.run(mux,check=True,timeout=180,capture_output=True)
     info=probe(target)
     video=next(s for s in info["streams"] if s["codec_type"]=="video")
     audio=next(s for s in info["streams"] if s["codec_type"]=="audio")

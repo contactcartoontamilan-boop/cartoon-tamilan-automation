@@ -162,6 +162,10 @@ def _prepare_bundle(folder, story, kind, platforms, cycle):
     if index.is_file():
         queue = json.loads(index.read_text(encoding="utf-8"))
     else:
+        import shutil
+        disk = shutil.disk_usage(Path("."))
+        if disk.used / disk.total >= 0.80:
+            raise ValueError("Storage protection: disk usage >= 80%")
         if os.getenv("CT_V15_AUTO_LOCAL_SCENES", "").lower() == "true":
             from ct_v15_auto_scenes import disk_guard
             disk_guard(folder.parent if folder.parent.is_dir() else Path.cwd())

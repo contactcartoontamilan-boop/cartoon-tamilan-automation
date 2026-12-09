@@ -25,7 +25,8 @@ def main():
     a=read(BASE/"activation-report.json")
     active=Path(a["source"]).resolve(strict=True)
     if not active.is_relative_to(BASE.resolve()) or active.name!="source":raise ValueError("Invalid active source")
-    sample=child(BASE,Path(read(BASE/"all-platform-sample-report.json")["folder"]))
+    sample_report=read(BASE/"all-platform-sample-report.json")
+    sample=child(BASE,Path(sample_report["folder"]))
     if not sample.name.startswith("all-platform-sample-"):raise ValueError("Invalid sample folder")
     manifests=list((sample/"story").glob("*/manifest.json"))
     if len(manifests)!=1:raise SystemExit("HOLD: expected one original sample manifest")
@@ -109,7 +110,29 @@ def main():
     report["story_errors"]=len(report["errors"])
     report["duplicate_within_format"]=sum(x["duplicate_within_format"] for x in report["outputs"])
     report["chapters_omitted"]=sum(not x["chapter_shown"] for x in report["outputs"])
-    report["video_status"]="not_retested_by_poster_matrix"
+    # Record existing video results separately, never label a missing file PASS.
+    report["video_status"]="existing_sample_evidence_only"
+    report["video_outputs"]={k:sample_report.get("outputs",{}).get(k,{"status":"not_recorded"}) for k in
+         ("instagram_reel","facebook_reel","youtube_short","youtube_full_episode","news_reel")}
+    report["sample_run_status"]=sample_report.get("status")
+    report["video_errors"]=sample_report.get("errors",[])
+    # Check exact-cue registered scene art for this chapter, not the generic
+    # atmospheric cutaways. Do not silently use unrelated generated characters.
+    report["new_episode_art"]={"status":"hold_no_exact_cue_registered_art"}
+    try:
+        briefs=list((sample/"story").rglob("studio_scene_brief.json"))
+        if len(briefs)==1:
+            from ct_v14_open_generative_ai import episode_scenes
+            brief=read(briefs[0]);cues=[x["narration"] for x in brief["scenes"]]
+            matches=episode_scenes(story["link"],cues)
+            candidate=next((f for f in matches.values() if Path(f).suffix.lower()==".png"),None)
+            if candidate:
+                f=folder/"exact-cue-art"/"instagram.jpg"
+                row=v.render_story_design(candidate,story,f,SIZES["instagram_feed"],"instagram_feed",0)
+                check(row)
+                report["new_episode_art"]={"status":"registered_scene_preview_rendered","output":row,
+                    "character_consistency_verified":False,"scene_semantics_verified":False}
+    except Exception as e:report["new_episode_art"]={"status":"hold","type":type(e).__name__}
     report["artistic_qa"]="not_certified"
     p=folder/"design-report.json";p.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
     # Export all contact sheets plus a full-resolution example of every design,
@@ -120,7 +143,8 @@ def main():
         z.write(p,"design-report.json")
         for f in sheets.glob("*.jpg"):z.write(f,"contact-sheets/"+f.name)
         for f in (folder/"story-designs"/"instagram_feed").glob("*.jpg"):z.write(f,"full-size-instagram/"+f.name)
-        for f in (folder/"news-designs").rglob("*.jpg"):z.write(f,str(f.relative_to(folder)))
+        for section in ("news-designs","exact-cue-art"):
+            for f in (folder/section).rglob("*.jpg"):z.write(f,str(f.relative_to(folder)))
     os.replace(temp,archive)
     print(json.dumps({"status":"DESIGN_MATRIX_FINISHED","rendered":report["story_rendered"],"errors":report["story_errors"],
         "duplicates":report["duplicate_within_format"],"news":report["news"]["status"],"zip":str(archive)},ensure_ascii=False))

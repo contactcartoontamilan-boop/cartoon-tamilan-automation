@@ -124,7 +124,7 @@ def report(root):
         pass
     queue = read_json(root / "output/v12/news_review_queue.json")
     entries = queue.get("entries", [])
-    return {
+    result = {
         "mode": "read_only_advisory",
         "checked_at": clock.isoformat(),
         "server_arch": platform.machine(),
@@ -141,6 +141,9 @@ def report(root):
         "actions": actions,
         "note": "Advisory only; no commands executed, no provider permissions checked and no files deleted.",
     }
+    from ct_v20_intelligence import build
+    result["intelligence"] = build(root, result, now=clock)
+    return result
 
 
 def main():

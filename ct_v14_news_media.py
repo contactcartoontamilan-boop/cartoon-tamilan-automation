@@ -4,6 +4,7 @@ from pathlib import Path
 import fcntl
 import hashlib
 import json
+import os
 import re
 import subprocess
 from tempfile import TemporaryDirectory
@@ -15,7 +16,8 @@ from poster_generator import find_font, font_at, latin_font, require_tamil_shapi
 from ct_v14_news_music import make_music
 from ct_v14_news_photos import source_photo
 
-FORMAT = "source-photo-instrumental-v1"
+EDITORIAL = os.getenv("CT_V15_VISUAL_PROFILE") == "editorial"
+FORMAT = "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
 
 BEATS = {"anime": ("அனிமே", "AnimeNews"), "donghua": ("டோங்ஹுவா", "DonghuaNews"),
          "animation": ("அனிமேஷன்", "AnimationNews")}
@@ -36,6 +38,9 @@ def bulletin_text(item, *, photo_credit=""):
     beat, tag = BEATS.get(item["category"], BEATS["animation"])
     credit_line = f"படம் · {photo_credit}\n" if photo_credit else ""
     caption = (f"{beat} செய்தி · {label}\n{headline}\n\n"
+               f"அதிகாரப்பூர்வ மூலம் · {item['source']}\n{credit_line}{item['source_link']}\n\n"
+               f"#CartoonTamilan #{tag} #தமிழ் #TamilAnimeNews" if item["category"] == "anime" else
+               f"{beat} செய்தி · {label}\n{headline}\n\n"
                f"அதிகாரப்பூர்வ மூலம் · {item['source']}\n{credit_line}{item['source_link']}\n\n"
                f"#CartoonTamilan #{tag} #தமிழ்")
     return beat, label, caption
@@ -61,6 +66,17 @@ def _headline_lines(draw, text, font, width):
 def _card(item, photo, target):
     require_tamil_shaping()
     beat, label, _ = bulletin_text(item)
+    if EDITORIAL:
+        from ct_v15_visual import render_artwork
+        from ct_v15_editorial import fit
+        title = fit(item["headline"], 100)
+        if not title:
+            raise ValueError("News headline needs editorial review")
+        render_artwork(photo, title, target, (1080,1920), hint="news",
+                       label=beat + " / " + label,
+                       footer=str(item["source"]) + " / CartoonTamilan.in",
+                       news=True)
+        return
     image = Image.new("RGB", (720, 1280), "#0C1420")
     hero = (720, 634)
     backdrop = ImageOps.fit(photo, hero, method=Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(27))

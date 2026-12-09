@@ -182,6 +182,14 @@ def deliver_news(now=None, *, database=DATABASE, media=MEDIA, journal=JOURNAL):
         return {"status": "paused"}
     outcomes = {}
     with closing(_connect(database)) as db:
+        # Only enable reclassification with the tested merged cooldown publisher.
+        # Without it, leave the queue unchanged.
+        import ct_v14_video_publish as publisher
+        if (getattr(publisher,"YOUTUBE_UPLOAD_LIMIT",None)=="YouTube uploadLimitExceeded"
+                and callable(getattr(publisher,"_youtube_session_post",None))
+                and os.getenv(ENABLE_FLAGS["youtube_short"],"").strip().lower()=="true"):
+            from ct_v20_youtube_recovery import requeue_preflight
+            outcomes["youtube_recovery"]=requeue_preflight(db,journal,now)
         for platform in PLATFORMS:
             if os.getenv(ENABLE_FLAGS[platform], "").strip().lower() != "true":
                 outcomes[platform] = "disabled"

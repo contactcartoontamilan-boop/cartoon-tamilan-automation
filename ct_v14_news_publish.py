@@ -78,6 +78,8 @@ def admit(source, drafts, now, database=DATABASE):
 
 
 def _publish_one(row, media, journal):
+    # sqlite3.Row supports indexing, not .get(); Tamil caption scripting needs a mapping.
+    row = dict(row)
     link = row["source_link"]
     key = hashlib.sha256(link.encode()).hexdigest()
     item = dict(platform=row["platform"], story_url=link, story_title=row["headline"],
@@ -122,8 +124,8 @@ def preview_latest(database=DATABASE, media=MEDIA, *, stage=False):
         streams = json.loads(subprocess.check_output(
             ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height,channels",
              "-of", "json", str(video)], timeout=30))["streams"]
-        preview = dict(status="rendered", headline=row["headline"], source=row["source"],
-                       file=str(video), streams=streams, **record)
+        preview = dict(record, status="rendered", headline=row["headline"], source=row["source"],
+                       file=str(video), streams=streams)
         if stage:
             from ct_v14_video_publish import _publish_video_media_url
             with video.open("rb") as asset:

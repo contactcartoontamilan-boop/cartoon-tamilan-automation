@@ -10,6 +10,7 @@ import subprocess
 
 from ct_v14_news_media import BEATS, FORMAT, bulletin_text, render_bulletin
 from ct_v14_news_photos import SourcePhotoUnavailable
+from ct_v15_tamil_news import UnsupportedHeadline
 from ct_v14_video_publish import CONFIRMATION, ENABLE_FLAGS, YOUTUBE_INVALID_GRANT, publish_verified_video
 
 DATABASE = Path("data/v14_news.sqlite3")
@@ -115,7 +116,7 @@ def preview_latest(database=DATABASE, media=MEDIA, *, stage=False):
         key = hashlib.sha256(row["source_link"].encode()).hexdigest()[:24]
         try:
             video = render_bulletin(row, Path(media)/key)
-        except SourcePhotoUnavailable:
+        except (SourcePhotoUnavailable, UnsupportedHeadline):
             continue
         record = json.loads(video.with_name("media.json").read_text(encoding="utf-8"))
         streams = json.loads(subprocess.check_output(
@@ -148,6 +149,8 @@ def _deliver_job(db, row, now, media, journal):
         else:
             state = "needs_reconciliation"
         reason = result.get("error") or result.get("error_type")
+    except UnsupportedHeadline:
+        state, reason = "preparation_failed", "editorial_translation_hold"
     except SourcePhotoUnavailable:
         state, reason = "waiting_source_photo", "No usable photo from the official update"
     except (PermissionError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -155,6 +158,8 @@ def _deliver_job(db, row, now, media, journal):
         state = "processing" if row["prior_status"] == "processing" else "preparation_failed"
         reason = type(exc).__name__
     delay = {"processing": 2, "preparation_failed": 15, "preflight_wait": 15, "waiting_source_photo": 30}.get(state, 0)
+    if reason == "editorial_translation_hold":
+        delay = 24 * 60  # keep the job; allow other news to progress
     next_at = (now + timedelta(minutes=delay)).isoformat()
     with db:
         db.execute("UPDATE jobs SET status=?,next_at=?,updated=?,remote_id=COALESCE(?,remote_id),reason=? "

@@ -112,6 +112,30 @@ def _speak_mixed_tamil(neural, spoken, path):
         ("DLC","டி எல் சி"),
     ):
         spoken=re.sub(r"(?<![A-Za-z])"+re.escape(original)+r"(?![A-Za-z])",lambda _:phonetic,spoken,flags=re.I)
+    # Preserve quoted Bengali source text rather than silently skipping it.
+    # Explicit local fallback; not a Tamil translation or same-speaker voice.
+    if any(ch.isalpha() and not (ch.isascii() or 0x0B80<=ord(ch)<=0x0BFF or 0x0980<=ord(ch)<=0x09FF) for ch in spoken):
+        raise ValueError("Unsupported narration script; translation required")
+    if re.search(r"[\u0980-\u09ff]", spoken):
+        parts=re.split(r"([\u0980-\u09ff]+(?:\s+[\u0980-\u09ff]+)*)",spoken)
+        with tempfile.TemporaryDirectory(dir=path.parent) as d:
+            with wave.open(str(path),"wb") as out:
+                out.setparams((1,2,24000,0,"NONE","not compressed"))
+                for i,part in enumerate(parts):
+                    if not any(ch.isalnum() for ch in part):continue
+                    clip=Path(d)/f"part-{i}.wav"
+                    if re.search(r"[\u0980-\u09ff]",part):
+                        raw=clip.with_suffix(".raw.wav")
+                        subprocess.run(["espeak-ng","-v","bn+f3","-s","150","-w",str(raw),"--stdin"],
+                                       input=part,text=True,check=True,timeout=45)
+                        subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(raw),"-ar","24000","-ac","1","-c:a","pcm_s16le",str(clip)],check=True,timeout=45)
+                    else:
+                        _speak_mixed_tamil(neural,part,clip)
+                    with wave.open(str(clip),"rb") as src:
+                        if (src.getnchannels(),src.getsampwidth(),src.getframerate())!=(1,2,24000) or not src.getnframes():
+                            raise ValueError("Mixed narration invalid PCM")
+                        out.writeframesraw(src.readframes(src.getnframes()))
+        return
     latin = r"[A-Za-z]+(?:[ .'-]+[A-Za-z]+)*"
     if not re.search(latin, spoken):
         neural.save_wav(neural.synthesize(spoken, voice="female", seed=0), str(path))

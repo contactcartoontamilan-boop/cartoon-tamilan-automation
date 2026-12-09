@@ -176,6 +176,9 @@ def inspect_quality(pilot):
 def build(root,operations,stack=None,now=None):
     root=Path(root);stack=Path(stack or Path.home()/"ct-ai");now=now or datetime.now(timezone.utc)
     rows=observed_metrics(root,now);aud=audience(rows);ab=experiments(rows)
+    provider=read(root/"output/v20_audience_report.json",{})
+    if not isinstance(provider,dict):provider={}
+    provider_summary={"status":provider.get("status","not_collected"),"checked_at":provider.get("checked_at"),"providers":provider.get("providers",{}),"recommendations":provider.get("recommendations",[]),"auto_apply":False}
     chars=character_registry(root);music=music_evidence(stack,now)
     pilot=last_pilot(stack);quality=inspect_quality(pilot)
     news=[]
@@ -205,7 +208,7 @@ def build(root,operations,stack=None,now=None):
             "modules":{
               "chief_manager":module("active_report",priorities=operations.get("actions",[])),
               "trend_intelligence":module("freshness_only",news=news,live_popularity_feed=False),
-              "audience_intelligence":module("observed_export" if aud else "hold_no_metrics",platforms=aud),
+              "audience_intelligence":module("observed_export" if aud else "hold_no_metrics",platforms=aud,provider_report=provider_summary),
               "creative_director":module("profiles_ready",profiles=PROFILES),
               "character_memory":module("registry_checked" if chars["references"] else "hold_no_references",**chars),
               "voice_director":module("glossary_ready",voice="local Tamil female",speed=1.3,asr=quality["tests"].get("tamil_asr_sample"),emotion_control_verified=False),

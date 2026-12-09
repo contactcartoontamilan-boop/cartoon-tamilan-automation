@@ -122,29 +122,46 @@ def main():
         os.environ["CT_V15_VISUAL_PROFILE"]="editorial"
         # Allocate backgrounds by elapsed time, not cue index, so long narration
         # cannot repeatedly sample the same few images due to periodic cycling.
+        # Persist completed segments across interrupted runs; exact audio/cues/art key.
+        identity=hashlib.sha256(json.dumps([str(original),original.stat().st_size,original.stat().st_mtime_ns,cues,series,badge, [hashlib.sha256(p.read_bytes()).hexdigest() for p in pool], "repair-segments-v2"],ensure_ascii=False).encode()).hexdigest()[:24]
+        work=dest/("segments-"+identity)
+        work.mkdir(exist_ok=True)
+        if work.is_symlink():raise ValueError("Unsafe checkpoint directory")
         with tempfile.TemporaryDirectory(dir=dest) as temp:
-            work=Path(temp)
+            scratch=Path(temp)
             concat=[]
             total=cues[-1][1]
             for i,(start,end,caption) in enumerate(cues):
                 disk_guard(dest)
                 # Six consecutive narrative sections, each with different mood art.
                 idx=min(len(pool)-1,((start+end)*len(pool))//(2*total))
+                n=end-start
+                segment=work/f"shot{i:03d}.mp4"
+                if segment.is_file() and not segment.is_symlink():
+                    try:
+                        meta=probe(segment)
+                        v=next(s for s in meta["streams"] if s["codec_type"]=="video")
+                        if (v.get("width"),v.get("height"),v.get("codec_name"))==(1920,1080,"h264") and abs(float(meta["format"]["duration"])-n/24)<.1:
+                            concat.append("file '"+segment.name+"'")
+                            if i%10==0:print("VISUAL_REUSED:",i+1,"/",len(cues),flush=True)
+                            continue
+                    except (ValueError,KeyError,StopIteration,OSError,subprocess.SubprocessError):
+                        pass
                 with Image.open(pool[idx]) as im:
                     frame=ImageOps.fit(im.convert("RGB"),SIZE,method=Image.Resampling.LANCZOS)
                 frame=overlay(frame,caption,i,series,badge,"#65D6C4",outro=False)
                 pic=work/f"shot{i:03d}.png";frame.save(pic)
-                segment=work/f"shot{i:03d}.mp4"
-                n=end-start
+                partial=scratch/f"shot{i:03d}.mp4"
                 run(["ffmpeg","-nostdin","-v","error","-i",pic,
                     "-vf",f"zoompan=z='1+0.035*on/{n}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d={n}:s=1920x1080:fps=24,setsar=1,format=yuv420p",
                     "-frames:v",str(n),"-an","-c:v","libx264","-threads","2","-preset","veryfast",
-                    "-crf","21",segment],max(90,n//3))
+                    "-crf","21",partial],max(90,n//3))
+                partial.replace(segment)
                 concat.append("file '"+segment.name+"'")
                 pic.unlink()
                 if i%10==0:print("VISUAL_RENDER:",i+1,"/",len(cues),flush=True)
             listing=work/"concat.txt";listing.write_text("\n".join(concat)+"\n")
-            final=work/"repaired.mp4"
+            final=scratch/"repaired.mp4"
             run(["ffmpeg","-nostdin","-v","error","-f","concat","-safe","1","-i",listing,
                  "-i",original,"-map","0:v:0","-map","1:a:0","-c","copy","-movflags","+faststart",final],300)
             # Confirm that the complete AAC payload is unchanged.
@@ -174,6 +191,8 @@ def main():
         tmp=report_path.with_suffix(".repair.tmp")
         tmp.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n")
         tmp.replace(report_path)
+        # Remove only this repair-owned checkpoint once the candidate is verified.
+        shutil.rmtree(work)
         print("FULL_EPISODE_TECHNICAL_PASS; production unchanged",flush=True)
         return int(bool(report["technical_holds"]))
 

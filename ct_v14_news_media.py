@@ -145,6 +145,14 @@ def render_bulletin(item, folder):
             if not MOTION:
                 _card(item, photo, work/"cover.jpg")
             mood, seconds = make_music(item, work/"instrumental.wav")
+            music_proof = {"kind":"original_synthesis","mood":mood}
+            if MOTION:
+                from ct_v15_music_library import family, select_track
+                candidate = work/"licensed.wav"
+                proof = select_track(mood,family(item["headline"]+" "+item["source"]),seconds,candidate,item["source_link"])
+                if proof:
+                    candidate.replace(work/"instrumental.wav")
+                    music_proof = proof
             target = work/"bulletin.mp4"
             if MOTION:
                 from ct_v15_news_motion import motion_bulletin
@@ -166,7 +174,7 @@ def render_bulletin(item, folder):
                       "music_mood": mood, "seconds": round(seconds,2),
                       "cover_sha256": hashlib.sha256((work/"cover.jpg").read_bytes()).hexdigest()}
             if MOTION:
-                record.update(slides=provenance,slide_count=4,licensed_photo_count=len(photos),motion_text=True)
+                record.update(slides=provenance,slide_count=4,licensed_photo_count=len(photos),motion_text=True,music_provenance=music_proof)
                 if not photos:
                     record["photo_credit"] = ""
             (work/"media.json").write_text(json.dumps(record, ensure_ascii=False)+"\n", encoding="utf-8")

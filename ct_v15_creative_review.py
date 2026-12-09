@@ -113,7 +113,7 @@ def audio_metrics(path, duration):
             "scope": "sample_only_not_pronunciation_or_emotion_verification"}
 
 
-def video_review(path, row, out, token, full):
+def video_review(path, row, out, token, full, *, aspect=9/16):
     errors, warnings = [], []
     if path.stat().st_size > SIZE_LIMIT:
         errors.append("asset_exceeds_existing_uploader_limit")
@@ -131,8 +131,10 @@ def video_review(path, row, out, token, full):
         errors.append("missing_or_non_h264_video")
     if not a or a.get("codec_name") != "aac":
         errors.append("missing_or_non_aac_audio")
-    if not full and (not 60 <= duration <= 180 or not w or abs(w/h - 9/16) > .025):
+    if not full and (not 60 <= duration <= 180 or not w or abs(w/h - aspect) > .025):
         errors.append("short_duration_or_aspect_mismatch")
+    if full and (not h or abs(w/h - 16/9) > .025):
+        errors.append("full_episode_aspect_mismatch")
     if min(w,h) < 720:
         warnings.append("low_resolution")
     frames = []

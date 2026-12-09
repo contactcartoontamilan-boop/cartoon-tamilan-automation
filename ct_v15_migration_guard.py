@@ -34,4 +34,10 @@ if __name__=="__main__":
     assert scheduler_guard_reconciled(original,local,candidate)
     assert not scheduler_guard_reconciled(original,local+b'# unknown edit\n',candidate)
     assert not scheduler_guard_reconciled(original,local,local)
+    from pathlib import Path
+    actual=Path(__file__).with_name("ct_v14_scheduler.py").read_bytes()
+    assert actual.count(DISK_GUARD+V15_GUARD)==1, "Actual scheduler differs from tested fixture"
+    local_shape=actual.replace(V15_GUARD,b"",1)
+    original_shape=local_shape.replace(DISK_GUARD,b"",1)
+    assert scheduler_guard_reconciled(original_shape,local_shape,actual)
     print("EXACT_SCHEDULER_GUARD_TEST_PASS")

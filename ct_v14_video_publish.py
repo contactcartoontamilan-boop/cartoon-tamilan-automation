@@ -595,12 +595,15 @@ def _publish_youtube_video(item: dict, *, is_short: bool) -> dict:
     token = _youtube_access_token()
     path = Path(item["video_file"])
     size = path.stat().st_size
+    from ct_v15_editorial import tags, video_title
+    title = (video_title(item.get("series_title"), item.get("story_title"), item.get("episode_number"), short=is_short)
+             if item.get("episode_number") and item.get("series_title") else item.get("youtube_title", item["story_title"])[:100])
     metadata = {
         "snippet": {
-            "title": item.get("youtube_title", item["story_title"])[:100],
+            "title": title,
             "description": item["caption"][:5000],
-            "tags": item.get("youtube_tags") or (["CartoonTamilan", "TamilStories", "Shorts"] if is_short else
-                     ["CartoonTamilan", "TamilStories", "TamilAnime", "FullEpisode"]),
+            "tags": item.get("youtube_tags") or tags(item.get("series_title"), item.get("story_title"),
+                                                      item.get("episode_number"), short=is_short),
             "categoryId": "24",
             "defaultLanguage": "ta",
         },

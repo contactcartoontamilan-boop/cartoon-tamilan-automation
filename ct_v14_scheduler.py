@@ -162,6 +162,9 @@ def _prepare_bundle(folder, story, kind, platforms, cycle):
     if index.is_file():
         queue = json.loads(index.read_text(encoding="utf-8"))
     else:
+        if os.getenv("CT_V15_AUTO_LOCAL_SCENES", "").lower() == "true":
+            from ct_v15_auto_scenes import disk_guard
+            disk_guard(folder.parent if folder.parent.is_dir() else Path.cwd())
         preview = prepare_image_posts(outdir=folder, story=story, repost_round=cycle)
         if preview["stories_prepared"] != 1:
             failures = preview.get("failures") or []
@@ -539,6 +542,12 @@ def process_due(outdir: str, schedule_path: Path = SCHEDULE, state_path: Path = 
                 report["account_verification"] = receipt_changes
         except (OSError, ValueError, sqlite3.Error) as exc:
             report["account_verification"] = {"error_type": type(exc).__name__}
+        if os.getenv("CT_V15_VERIFIED_CLEANUP", "").lower() == "true":
+            try:
+                from ct_v15_maintenance import verified_cleanup_due
+                report["verified_cleanup"] = verified_cleanup_due(schedule_path, state_path, outdir)
+            except Exception as exc:
+                report["verified_cleanup"] = {"status":"held","error_type":type(exc).__name__}
         return report
 
 

@@ -62,5 +62,6 @@ with tempfile.TemporaryDirectory() as d:
     related["editorial_design_allowed"]=False
     library.write_text(json.dumps({"series-a":{"all_series_updates":True,"titles":["Example Anime"],"assets":[related,still]}}))
     assert len(official_records(item))==1
+    assert len(permitted_photos(item,[],poster_only=True))==1
 print("OFFICIAL_POSTER_FIRST_AND_NO_AI_FALLBACK_PASS")
 print("LICENSED_SAME_SERIES_REFERENCE_FALLBACK_PASS")

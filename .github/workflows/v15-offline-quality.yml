@@ -1,0 +1,37 @@
+name: V15 offline quality
+on:
+  push:
+    branches: [feature/v14-verified-media-lifecycle]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v15-offline-quality
+  cancel-in-progress: true
+jobs:
+  editorial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile Python and check shell syntax
+        run: |
+          python3 -m compileall -q .
+          bash -n ct_v15_free_stack_install.sh
+      - name: Source-grounded Tamil editorial tests
+        run: |
+          python3 ct_v15_editorial.py
+          python3 ct_v15_tamil_news.py
+      - name: Check platform separation and release wiring
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path("ct_v14_hourly_media.py").read_text()
+          assert 'output_name="youtube_short_9x16.mp4"' in source
+          assert 'shutil.copy2(reel_path, short_path)' not in source
+          assert 'youtube_short=short_path' in source
+          assert 'stage("narrated_news_smoke",narrated_news)' in Path("ct_v15_auto_release.py").read_text()
+          print("STATIC_WIRING_PASS; Oracle rendering and live publication not tested")
+          PY

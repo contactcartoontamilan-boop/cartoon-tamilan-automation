@@ -86,8 +86,8 @@ def _publish_one(row, media, journal):
                 id=hashlib.sha256((row["platform"]+"\n"+link).encode()).hexdigest()[:24])
     # A remote upload may have succeeded before the news metadata transaction
     # committed. Reuse only an exact published journal receipt, never a guess.
-    path = Path(journal)
-    if path.is_file():
+    path = Path(journal) if journal is not None else None
+    if path is not None and path.is_file():
         with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=5)) as db:
             prior = db.execute("SELECT status,remote_id FROM deliveries WHERE platform=? AND draft_id=? AND story_url=?",
                                (item["platform"],item["id"],link)).fetchone()

@@ -81,13 +81,24 @@ def run():
         if read(BASE/"activation-report.json")!=a:raise ValueError("Source changed")
         folder=Path(tempfile.mkdtemp(prefix="all-platform-sample-",dir=BASE))
         os.chdir(LIVE);sys.path.insert(0,str(source));sys.dont_write_bytecode=True
+        # Re-test the reviewed multilingual fixes without replacing live source.
+        patch_commit="a4ccee583f8520ac7443d97b17dc56d4075d263a"
+        patch=folder/"reviewed-patch";patch.mkdir()
+        for name in ("ct_v15_visual.py","ct_v14_hourly_media.py"):
+            blob=subprocess.check_output(["git","-C",str(LIVE),"show",patch_commit+":"+name],timeout=30)
+            compile(blob,name,"exec")
+            (patch/name).write_bytes(blob)
+        sys.path.insert(0,str(patch))
         report={"started_at":utc().isoformat(),"active_commit":a.get("integrated_release"),"folder":str(folder),
-                "status":"running","outputs":{},"errors":[],"published":False,"manual_uploads":0,"quality_approved":False}
+                "status":"running","reviewed_patch_commit":patch_commit,"outputs":{},"errors":[],"published":False,"manual_uploads":0,"quality_approved":False}
         def checkpoint():
             report["checked_at"]=utc().isoformat()
             save(folder/"report.json",report);save(REPORT,report)
         checkpoint()
         try:
+            from ct_v15_visual import faces,font_runs
+            assert font_runs("தமிழ் এবং English",faces(False),36)
+            print("MULTILINGUAL_FONT_PREFLIGHT_PASS",flush=True)
             from ct_v14_image_post import prepare_image_posts
             from ct_v14_hourly_media import prepare_hourly_media
             from ct_v14_social_queue import prepare_social_queue

@@ -100,7 +100,8 @@ def render(item,plan,folder,kind=None):
         dy=max(1065,ty+title_img.height+8)
         if dy+date_img.height>1210:raise ValueError("Release date exceeds safe area")
         bg.alpha_composite(date_img,(60,dy))
-    footer,_,_=block("CARTOON TAMILAN  /  "+str(meta["credit"]),faces(False),960,78,26,2,color="white",min_pts=18)
+    credit=("தொடரின் குறிப்புப் படம் / " if meta.get("role") not in {"poster","key_visual"} else "")+str(meta["credit"])
+    footer,_,_=block("CARTOON TAMILAN  /  "+credit,faces(False),960,78,26,2,color="white",min_pts=18)
     bg.alpha_composite(footer,(60,1255))
     folder.mkdir(parents=True,exist_ok=True)
     image_path=folder/"instagram-feed.jpg"
@@ -108,7 +109,7 @@ def render(item,plan,folder,kind=None):
     with Image.open(image_path) as check:
         if check.size!=(1080,1350):raise ValueError("Wrong aspect ratio")
     return {"file":str(image_path),"sha256":hashlib.sha256(image_path.read_bytes()).hexdigest(),"template":kind,
-            "size":[1080,1350],"asset":meta["url"],"permission":meta["permission"]}
+            "size":[1080,1350],"asset":meta["url"],"permission":meta["permission"],"visual_role":meta.get("role"),"design_type":"editorial_recomposition"}
 
 def beat_probe(file):
     """Estimate beat interval from local audio PCM onset energy.
@@ -168,7 +169,10 @@ def draft_worker(v,base,root):
             if discovery is None:discovery=(item,candidates)
             holds["missing_registered_assets"]+=1
             continue
-        try:plan=official_plan(permitted_photos(item,candidates))
+        try:
+            photos=permitted_photos(item,candidates,poster_only=True)
+            try:plan=official_plan(photos)
+            except SourcePhotoUnavailable:plan=photos[:1]
         except SourcePhotoUnavailable:
             holds["official_visual_hold"]+=1
             # One discovery attempt per tick to bound network/CPU load.
@@ -176,13 +180,14 @@ def draft_worker(v,base,root):
         decision=route(item)
         result=render(item,plan,folder)
         slides=[]
-        if decision["carousel_draft"]:
+        if decision["carousel_draft"] and len(plan)>=2:
             slides.append(result)
             for i,fact in enumerate(item["tamil_script"].get("facts",[])[:2],1):
                 if not isinstance(fact,str) or not fact.strip():continue
                 copy=dict(item,tamil_script=dict(item["tamil_script"],heading=fact,release_date=None))
                 p=plan[i]
                 slides.append(render(copy,[p,plan[0]],folder/("slide-"+str(i)),kind="spotlight"))
+        decision["multi_image_ready"]=len(plan)>=2
         manifest={"status":"draft_rendered","source_link":item["source_link"],"route":decision,"poster":result,"carousel":slides,
                   "subjective_quality_verified":False,"published":False}
         v.save(folder/"manifest.json",manifest)

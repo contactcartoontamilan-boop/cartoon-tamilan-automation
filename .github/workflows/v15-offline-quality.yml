@@ -38,3 +38,30 @@ jobs:
           assert 'stage("narrated_news_smoke",narrated_news)' in Path("ct_v15_auto_release.py").read_text()
           print("STATIC_WIRING_PASS; Oracle rendering and live publication not tested")
           PY
+      - name: Supervisor safety and update gate tests
+        run: |
+          python3 - <<'PY'
+          import io, json, tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import ct_v20_supervisor as s
+          sha = "a" * 40
+          good = {"head_sha": sha, "head_branch": s.BRANCH, "status": "completed", "conclusion": "success"}
+          def check(rows):
+              with patch.object(s, "urlopen", return_value=io.BytesIO(json.dumps({"workflow_runs": rows}).encode())):
+                  return s.ci_pass(sha)
+          assert check([good])
+          assert not check([dict(good, conclusion="failure")])
+          assert not check([dict(good, head_sha="b"*40)])
+          assert not check([dict(good, head_branch="main")])
+          assert not check([])
+          with tempfile.TemporaryDirectory() as d:
+              path = Path(d) / "state.json"
+              s.save(path, {"last_attempt": sha})
+              assert s.read(path)["last_attempt"] == sha
+              with (Path(d)/"test.lock").open("a") as lock:
+                  import fcntl
+                  fcntl.flock(lock, fcntl.LOCK_EX)
+                  assert s.busy(Path(d)/"test.lock")
+          print("SUPERVISOR_SAFETY_TEST_PASS")
+          PY

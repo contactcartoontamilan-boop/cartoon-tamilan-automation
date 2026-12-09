@@ -545,7 +545,7 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             if mood_audio:
                 from ct_v15_sound import original_bed
                 from ct_v15_visual import theme_for
-                original_bed(music_path,effects_path,boundaries,cues,theme_for(series_name+" "+str(story.get("title",""))), style="tamil", seed=str(story.get("link","")))
+                original_bed(music_path,effects_path,boundaries,cues,theme_for(series_name+" "+str(story.get("title",""))), style="tamil", seed=str(story.get("link",""))+ ("|youtube_short" if youtube_short else "|instagram" if not is_full_episode else "|full_episode"))
             else:
                 _create_reel_sound_design(music_path, effects_path, boundaries, cues)
         if voiced:
@@ -774,7 +774,7 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
             )
             if v15_auto:
                 from ct_v15_auto_scenes import technical_gate
-                technical_gate(reel_path, long_path, target, instagram=instagram_path)
+                technical_gate(reel_path, long_path, target, instagram=instagram_path, youtube_short=short_path)
                 if _sha(short_path) == _sha(reel_path):
                     raise ValueError("YouTube Short must be independently edited")
             video_path = reel_path

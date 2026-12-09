@@ -1,11 +1,12 @@
-"""Official poster-first news policy. No random or generated visuals."""
+"""Official poster preferred; licensed same-series HD artwork may supply an editorial design."""
 import json
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
 POSTER={"poster","key_visual"}
-OTHER={"official_still","character_art","announcement_image"}
+OTHER={"official_still","character_art","announcement_image","related_still","licensed_character_art"}
+RELATED={"related_still","licensed_character_art"}
 def synthetic_item(item):
     return os.getenv("DRY_RUN","true").lower()=="true" and urlsplit(item["source_link"]).hostname=="example.invalid"
 
@@ -55,13 +56,16 @@ def official_records(item):
     approved=[];seen=set()
     for r in rows[:60]:
         if not isinstance(r,dict) or r.get("role") not in POSTER|OTHER:continue
-        if r.get("series_id")!=series or r.get("official_source") is not True:continue
+        if r.get("series_id")!=series:continue
+        if r.get("role") in RELATED:
+            if r.get("identity_verified") is not True or r.get("editorial_design_allowed") is not True:continue
+        elif r.get("official_source") is not True:continue
         if r.get("commercial_social_use") is not True:continue
         if not isinstance(r.get("platforms"),list) or not {"instagram","facebook","youtube"}.issubset(r["platforms"]):continue
         if not all(isinstance(r.get(k),str) and r[k].strip() for k in ("url","source_reference","permission_reference","credit")):continue
         if not _web(r["url"]) or not _web(r["source_reference"]) or r["url"] in seen:continue
         seen.add(r["url"])
-        approved.append(dict(r,origin="official_series_asset",permission=r["permission_reference"]))
+        approved.append(dict(r,origin="licensed_related_series_asset" if r["role"] in RELATED else "official_series_asset",permission=r["permission_reference"]))
     return sorted(approved,key=lambda r:r["role"] not in POSTER)
 
 def discover_hd(item,candidates):
@@ -116,11 +120,14 @@ def discover_hd(item,candidates):
 
 def official_plan(photos):
     from ct_v14_news_photos import SourcePhotoUnavailable
-    posters=[p for p in photos if p[1].get("role") in POSTER]
-    if not posters:raise SourcePhotoUnavailable("Official poster required")
-    first=posters[0]
-    rest=[p for p in photos if p[1].get("role") in OTHER and p[1].get("series_id")==first[1].get("series_id")]
-    if not rest:raise SourcePhotoUnavailable("Additional same-series official image required")
+    # An existing authorized image can be the hero of a newly designed
+    # editorial news poster even if there is no new announcement key visual.
+    usable=[p for p in photos if p[1].get("role") in POSTER|OTHER and p[1].get("series_id")]
+    if not usable:raise SourcePhotoUnavailable("Same-series HD visual required")
+    first=next((p for p in usable if p[1]["role"] in POSTER),usable[0])
+    rest=[p for p in usable if p[1]["series_id"]==first[1]["series_id"] and p[1]["url"]!=first[1]["url"]]
+    # Avoid a fake multi-image reel: two actual images minimum.
+    if not rest:raise SourcePhotoUnavailable("Additional same-series HD visual required")
     chosen=[first]+rest[:3]
     if len(chosen)==2:return [first,rest[0],rest[0],first]
     if len(chosen)==3:return chosen+[first]
@@ -158,4 +165,4 @@ def cached_official(item,record):
         r=by_url.get(s.get("approved_url"))
         if not r or s.get("kind")!="licensed_source_photo":return False
         if any(s.get(k)!=r.get(k) for k in ("role","series_id","permission","source_reference")):return False
-    return slides[0]["role"] in POSTER and len({s["approved_url"] for s in slides})>=2 and any(s["role"] in OTHER for s in slides[1:])
+    return (slides[0]["role"] in POSTER|OTHER and len({s["approved_url"] for s in slides})>=2\n            and len({s["series_id"] for s in slides})==1\n            and (slides[0]["role"] in POSTER or slides[0].get("editorial_visual_label")=="series_reference"))

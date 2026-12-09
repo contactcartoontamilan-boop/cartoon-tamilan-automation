@@ -3,6 +3,7 @@ from functools import lru_cache
 from html import unescape
 from pathlib import Path
 import re
+import os
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
@@ -102,6 +103,34 @@ def _runs(line, faces):
 
 def _text(draw, text, x, y, width, size, max_lines, color, *, bold=False):
     """Fit whole words, then draw each script with a font that contains it."""
+    if os.getenv("CT_V15_VISUAL_PROFILE") == "editorial":
+        from ct_v15_visual import faces as font_paths, font_runs, line_width, display
+        text = display(text)
+        paths = font_paths(bold)
+        for pts in range(size, 13, -1):
+            lines, current = [], ""
+            for word in text.split():
+                joined = (current + " " + word).strip()
+                if current and line_width(joined, paths, pts) > width:
+                    lines.append(current)
+                    current = word
+                else:
+                    current = joined
+            if current:
+                lines.append(current)
+            if lines and len(lines) <= max_lines and all(line_width(line, paths, pts) <= width for line in lines):
+                runs = [font_runs(line, paths, pts) for line in lines]
+                ascent = max(f.getmetrics()[0] for row in runs for f,v in row)
+                descent = max(f.getmetrics()[1] for row in runs for f,v in row)
+                advance = ascent+descent+max(2,pts//9)
+                for row in runs:
+                    left = x
+                    for font, value in row:
+                        draw.text((left,y+ascent),value,font=font,anchor="ls",fill=color)
+                        left += font.getlength(value)
+                    y += advance
+                return y
+        raise ValueError("V15 episode copy cannot fit safe area")
     for pts in range(size, 13, -1):
         faces = _faces(pts, bold)
         def length(value):

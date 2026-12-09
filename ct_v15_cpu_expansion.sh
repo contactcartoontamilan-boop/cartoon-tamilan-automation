@@ -50,7 +50,7 @@ writer(){
  if [[ "$help" == *"--simple-io"* ]]; then flags+=(--simple-io); fi
  if [[ "$help" == *"--no-display-prompt"* ]]; then flags+=(--no-display-prompt); fi
  local rc=0
- timeout 180 setsid nice -n 10 "$cli" -m "$model" -t 2 -c 1024 -n 32 "${flags[@]}" -p 'Write a short English headline about a fictional animation trailer.' > "$ROOT/writer-smoke.log" 2>&1 </dev/null || rc=$?
+ setsid --wait timeout 180 nice -n 10 "$cli" -m "$model" -t 2 -c 1024 -n 32 "${flags[@]}" -p 'Write a short English headline about a fictional animation trailer.' > "$ROOT/writer-smoke.log" 2>&1 </dev/null || rc=$?
  if ((rc != 0)); then report "Writer inference exit: $rc"; return 1; fi
  # Require measured generation throughput, not just the CLI banner or prompt.
  python3 - "$ROOT/writer-smoke.log" "$ROOT/writer-smoke.txt" <<'PY'
@@ -60,7 +60,7 @@ s=Path(sys.argv[1]).read_text(errors="replace")
 s=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]","",s)
 rates=re.findall(r"Generation:\s*([0-9.]+)\s*t/s",s,re.I)
 if not rates:
-    rates=re.findall(r"(?m)^.*?eval time\s*=.*?/\s*([1-9][0-9]*)\s+runs",s)
+    rates=re.findall(r"(?m)^\s*(?:llama_perf_context_print:\s*)?eval time\s*=.*?/\s*([1-9][0-9]*)\s+runs",s)
 if not rates or not any(float(x)>0 for x in rates):
     raise SystemExit("No measured generation in captured output")
 Path(sys.argv[2]).write_text(s)

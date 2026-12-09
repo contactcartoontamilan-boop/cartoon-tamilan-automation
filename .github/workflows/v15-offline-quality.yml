@@ -65,3 +65,28 @@ jobs:
                   assert s.busy(Path(d)/"test.lock")
           print("SUPERVISOR_SAFETY_TEST_PASS")
           PY
+      - name: Twelve intelligence workstreams and missing evidence tests
+        run: |
+          python3 - <<'PY'
+          import tempfile
+          from pathlib import Path
+          import ct_v20_intelligence as i
+          import ct_v15_control_plane as c
+          assert i.speech_text("Donghua Anime") == "டோங்ஹுவா அனிமே"
+          assert i.normalize_news("டாங்குவா") == "டோங்ஹுவா"
+          assert i.profile("youtube_short")["target_seconds"] != i.profile("instagram_reel")["target_seconds"]
+          with tempfile.TemporaryDirectory() as d:
+              root = Path(d)
+              q = i.build(root, {}, stack=root)
+              assert len(q["modules"]) == 12
+              assert not q["production_activated"]
+              assert q["modules"]["audience_intelligence"]["status"] == "hold_no_metrics"
+              assert q["modules"]["music_intelligence"]["status"] == "original_fallback"
+              assert q["modules"]["character_memory"]["status"] == "hold_no_references"
+              assert len(c.report(root)["intelligence"]["modules"]) == 12
+          base = {"platform":"youtube_short","experiment_id":"one","content_type":"story","impressions":2000}
+          rows = [dict(base,variant="a",clicks=400),dict(base,variant="b",clicks=40)]
+          assert i.experiments(rows)[0]["candidate"] == "a"
+          assert i.experiments([dict(row,impressions=10,clicks=1) for row in rows])[0]["candidate"] is None
+          print("TWELVE_WORKSTREAMS_TEST_PASS")
+          PY

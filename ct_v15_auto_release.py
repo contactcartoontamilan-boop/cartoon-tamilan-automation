@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Single local release run: resume only unfinished work and stage migration.
+No production publishing, cron mutation, queue edits, paid APIs or blind deployment.
+"""
+import argparse
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--live",type=Path,required=True)
+    p.add_argument("--commit",required=True)
+    a=p.parse_args()
+    live=a.live.resolve(strict=True)
+    src=Path(__file__).resolve().parent
+    root=Path.home()/"ct-ai/v15-master"
+    root.mkdir(parents=True,exist_ok=True)
+    os.umask(0o077)
+    lock=(root/"auto-release.lock").open("a")
+    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("RELEASE_ALREADY_RUNNING",flush=True);return 75
+    out=Path(tempfile.mkdtemp(prefix="auto-release-",dir=root))
+    report={"mode":"isolated_release","activated":False,"published":False,"deleted":False,
+            "commit":a.commit,"stages":{}}
+    def save():
+        tmp=out/"report.tmp"
+        tmp.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n")
+        tmp.replace(out/"report.json")
+    def stage(name,fn):
+        try:report["stages"][name]={"status":"pass","detail":fn()}
+        except Exception as e:report["stages"][name]={"status":"hold","error_type":type(e).__name__}
+        save()
+        print(name+": "+report["stages"][name]["status"].upper(),flush=True)
+    def command(cmd,log,timeout=180,cwd=src,env=None):
+        with (out/log).open("wb") as f:
+            r=subprocess.run([str(x) for x in cmd],cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=timeout)
+        if r.returncode:raise RuntimeError("Stage failed; see private stage log")
+    print("RELEASE_REPORT:",out/"report.json",flush=True)
+    def syntax():
+        n=0
+        for f in src.rglob("*.py"):
+            if any(x.startswith(".") for x in f.relative_to(src).parts):continue
+            compile(f.read_bytes(),str(f),"exec");n+=1
+        return n
+    stage("syntax",syntax)
+    def resources():
+        from ct_v15_auto_scenes import disk_guard
+        disk_guard(root)
+        d=shutil.disk_usage(root)
+        return {"free_GiB":round(d.free/1024**3,2),"used_pct":round(d.used/d.total*100,1)}
+    stage("resources",resources)
+    def inventory():
+        return {"python_packages":{n:importlib.util.find_spec(n) is not None for n in
+                    ("PIL","numpy","moviepy","onnxruntime","torch","cv2","realesrgan","gfpgan")},
+                "executables":{n:bool(shutil.which(n)) for n in ("ffmpeg","ffprobe","blender","node","fc-query")},
+                "note":"Detection only; no claim of compatibility or integration."}
+    stage("software_inventory",inventory)
+    def news():
+        from ct_v14_news_media import render_bulletin
+        item={"headline":"Cinematic animation editorial smoke test",
+              "source":"Local test","source_link":"https://example.invalid/local-test",
+              "category":"animation","studio_video":False,
+              "published_at":"2026-01-01T00:00:00+00:00","photo_candidates":[]}
+        # Intentionally no news network or permission claims during the test.
+        env=os.environ
+        for name in ("CT_V15_NEWS_MOTION","CT_V15_VISUAL_PROFILE"):
+            if env.get(name)!={"CT_V15_NEWS_MOTION":"true","CT_V15_VISUAL_PROFILE":"editorial"}[name]:
+                raise ValueError("Missing release environment")
+        with tempfile.TemporaryDirectory(dir=out) as d:
+            movie=render_bulletin(item,Path(d))
+            q=json.loads((movie.parent/"media.json").read_text())
+            if q.get("slide_count")!=4 or q.get("licensed_photo_count")!=0 or not q.get("motion_text"):
+                raise ValueError("News smoke failed")
+            return {"slides":4,"licensed_images":0,"motion_text":True,"synthetic_test":True}
+    # Disable permission libraries during this synthetic smoke test.
+    os.environ.update(CT_V15_NEWS_MOTION="true",CT_V15_VISUAL_PROFILE="editorial",
+        CT_V15_NEWS_PHOTO_RIGHTS=str(out/"empty-rights.json"),
+        CT_V15_MUSIC_LIBRARY=str(out/"empty-music"),ENABLE_AI_MEDIA_API="false",
+        HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",DRY_RUN="true")
+    stage("animated_news_smoke",news)
+    def repair():
+        files=sorted((root/"runs").glob("*/report.json"),reverse=True)
+        if not files:raise ValueError("Missing previous pilot")
+        q=json.loads(files[0].read_text())
+        gate=q.get("stages",{}).get("full_episode_qa",{}).get("result",{})
+        if gate.get("technical_gate")!="pass":
+            command([sys.executable,src/"ct_v15_repair_full.py","--run",files[0].parent],
+                    "full-repair.log",5400)
+        q=json.loads(files[0].read_text())
+        if q.get("technical_holds")!=[]:raise ValueError("Pilot holds remain")
+        return {"report":str(files[0]),"existing_narration_reused":True}
+    if report["stages"]["resources"]["status"]=="pass":
+        stage("full_episode_repair",repair)
+    else:
+        report["stages"]["full_episode_repair"]={"status":"hold","detail":"storage guard"}
+        save()
+    def migration():
+        allowed={"ct_v14_news_media.py","ct_v14_scheduler.py","ct_v14_video_publish.py"}
+        modified=set(subprocess.check_output(["git","-C",str(live),"diff","HEAD","--name-only"],text=True,timeout=15).splitlines())
+        if not modified.issubset(allowed):raise ValueError("Unexpected local changes")
+        patch=out/"local-changes.patch"
+        patch.write_bytes(subprocess.check_output(["git","-C",str(live),"diff","--binary","HEAD"],timeout=30))
+        # Validate against the exact pinned release without touching live worktree.
+        dest=out/"candidate"
+        try:
+            command(["git","-C",live,"worktree","add","--detach",dest,a.commit],"migration.log",120)
+            if patch.stat().st_size:
+                command(["git","-C",dest,"apply","--3way","--index",patch],"migration-apply.log",120)
+            command(["git","-C",dest,"diff","--cached","--check"],"migration-check.log")
+            for f in dest.rglob("*.py"):
+                compile(f.read_bytes(),str(f),"exec")
+        finally:
+            if dest.exists():
+                subprocess.run(["git","-C",str(live),"worktree","remove","--force",str(dest)],capture_output=True,timeout=120)
+        cron=subprocess.run(["crontab","-l"],capture_output=True,text=True,timeout=10)
+        if cron.returncode not in (0,1):raise RuntimeError("Cannot read cron")
+        entries=sum("ct-media-cleanup.py" in x or "ct-news-cleanup.py" in x for x in cron.stdout.splitlines() if not x.lstrip().startswith("#"))
+        report["legacy_cleanup_entries"]=entries
+        return {"local_changes_preserved":len(modified),"patch_compatible":True,"live_unchanged":True}
+    stage("migration_candidate",migration)
+    report["ready_for_deployment_review"]=all(s["status"]=="pass" for s in report["stages"].values()) and report.get("legacy_cleanup_entries")==0
+    report["finished_at"]=datetime.now(timezone.utc).isoformat()
+    report["remaining"]=["Production migration and verified-cleanup activation",
+        "Semantic story/voice/character/rights validation","Actual licensed music inventory and verified trend data",
+        "Local language model and advanced editor compatibility","Marketing analytics integration"]
+    save()
+    print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
+    return 0 if report["ready_for_deployment_review"] else 1
+if __name__=="__main__":
+    raise SystemExit(main())

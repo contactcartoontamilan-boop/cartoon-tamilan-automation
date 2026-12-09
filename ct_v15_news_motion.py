@@ -1,5 +1,5 @@
 """Local four-slide animated news editor. No paid API or invented news photos.
-Images require a recorded reuse permission; editorial graphics are the fallback.
+Real news requires official same-series visuals; no AI-generated fallback.
 """
 import hashlib
 import json
@@ -18,87 +18,7 @@ from ct_v15_creative_review import visual_signature,probe
 SIZE=(1080,1920)
 PALETTES=(("#101e35","#63e6d8"),("#28172f","#ffc27d"),("#182335","#b9caff"),("#162a24","#f9db85"))
 
-def permitted_photos(item,candidates):
-    """Accept exact source-bound URLs only from a local permission register.
-    Register maps source_link to {photo_url: documented_permission_reference}.
-    An official thumbnail, credit, or public URL alone is not permission.
-    """
-    path=Path(os.getenv("CT_V15_NEWS_PHOTO_RIGHTS","data/v15_news_photo_rights.json"))
-    try:
-        register=json.loads(path.read_text())
-        permitted=register.get(item["source_link"],{}) if isinstance(register,dict) else {}
-    except (OSError,ValueError,TypeError):
-        return []
-    if not isinstance(permitted,dict) or not permitted:return []
-    from ct_v14_news_photos import _studio_photos,_first_usable,_article_photos,_read
-    import requests
-    rows=_studio_photos(item["source_link"],candidates) if item.get("studio_video") else list(candidates)
-    if not item.get("studio_video"):
-        try:
-            html,final=_read(item["source_link"],photo=False)
-            if urlsplit(final).path.rstrip("/")==urlsplit(item["source_link"]).path.rstrip("/"):
-                rows+=_article_photos(html,final)
-        except (OSError,ValueError,requests.RequestException):
-            pass
-    rows=[r for r in rows if isinstance(r,dict) and isinstance(permitted.get(r.get("url")),str)
-          and permitted[r["url"]].strip()][:12]
-    result=[]; seen=[]; tried=set()
-    for row in rows:
-        match=_first_usable([row],tried)
-        if not match:continue
-        photo,source=match
-        if source["url"]!=row["url"] and not permitted.get(source["url"]):continue
-        sig=visual_signature(photo)
-        if any((sig^old).bit_count()<=9 for old in seen):continue
-        seen.append(sig)
-        result.append((photo,dict(source,permission=permitted.get(source["url"],permitted[row["url"]]))))
-        if len(result)==4:break
-    return result
-
-def illustrated_news(item,work,slots,used=()):
-    """Original anime-inspired editorial imagery, never claimed as show footage."""
-    import fcntl
-    from tempfile import TemporaryDirectory
-    from ct_v15_auto_scenes import AI,verify
-    cli=AI/"stable-diffusion.cpp/build/bin/sd-cli"
-    model=AI/"models/sdxs.safetensors"
-    if not os.access(cli,os.X_OK) or not model.is_file():
-        raise ValueError("News illustrations unavailable; hold instead of empty slide")
-    category=item.get("category","animation")
-    subject={
-        "anime":"anime illustration, Japanese animation production studio aesthetic",
-        "donghua":"Chinese fantasy animation-inspired illustration, painted scenery",
-        "animation":"cinematic animated film illustration, richly painted environment"
-    }.get(category,"cinematic animation-inspired illustration")
-    scenes=("cinematic establishing shot, atmospheric city skyline at blue hour, dramatic depth",
-            "close-up of an illuminated film reel and animation drawing desk, warm light, shallow depth of field",
-            "wide shot of a modern cinema auditorium, luminous screen with abstract color, no readable content",
-            "cinematic landscape, sunset horizon and glowing studio windows, sophisticated color grading")
-    result={}
-    seen=list(used)
-    seed=int(hashlib.sha256(item["source_link"].encode()).hexdigest()[:8],16)
-    with (AI/"image-test.lock").open("a") as lock:
-        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:raise ValueError("Local image engine busy; defer illustrated news")
-        for i in slots:
-            disk_guard(work)
-            for retry in range(2):
-                with TemporaryDirectory(dir=work) as temp:
-                    p=Path(temp)/"image.png"
-                    prompt=(subject+", "+scenes[i]+", professional film lighting, rich composition, detailed original artwork, no recognizable franchise character, no logos, no words, no watermark")
-                    try:
-                        subprocess.run([str(cli),"-m",str(model),"-p",prompt,
-                            "-W","512","-H","512","--cfg-scale","1","--steps","1",
-                            "--seed",str((seed+i*7919+retry)%2147483647),"-t","2","-o",str(p)],
-                            check=True,timeout=150,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                        sig=verify(p)
-                        if any((sig^old).bit_count()<=9 for old in seen):raise ValueError("Repeated visual")
-                        with Image.open(p) as im:art=im.convert("RGB")
-                        result[i]=(art,{"origin":"original_ai_illustration","credit":"AI illustration / not official footage","url":""})
-                        seen.append(sig);break
-                    except (OSError,ValueError,subprocess.SubprocessError):
-                        if retry==1:raise ValueError("News image quality failed; hold this bulletin")
-    return result
+from ct_v22_official_visuals import permitted_photos, official_plan, synthetic_item
 
 def layout(item,index,photo,credit,work):
     w,h=SIZE
@@ -114,7 +34,10 @@ def layout(item,index,photo,credit,work):
         art=ImageOps.contain(photo,hero,Image.Resampling.LANCZOS)
         background.paste(art,((w-art.width)//2,80+(hero[1]-art.height)//2))
     else:
-        # Deliberately graphic, not an AI reconstruction of an announced show.
+        if not synthetic_item(item):
+            from ct_v14_news_photos import SourcePhotoUnavailable
+            raise SourcePhotoUnavailable("Official visual required")
+        # Synthetic test only.
         for k in range(8):
             x=(seed//(k+1)+k*137+index*173)%w
             y=210+k*94
@@ -171,20 +94,18 @@ def motion_bulletin(item,photos,work,seconds,*,narration_boundaries=None):
             raise ValueError("Invalid narration timeline")
         frames=narration_boundaries[-1]
     clips=[]; provenance=[]
-    generated={}
-    # Keep synthetic release smoke tests lightweight; live bulletins may not use shapes-only fallback.
-    if len(photos)<4 and os.getenv("DRY_RUN","true").lower()=="false":
-        generated=illustrated_news(item,work,range(len(photos),4),[visual_signature(p) for p,m in photos])
+    plan=official_plan(photos) if not synthetic_item(item) or photos else [(None,{})]*4
     for i in range(4):
         disk_guard(work)
-        photo,meta=photos[i] if i<len(photos) else generated.get(i,(None,{}))
+        photo,meta=plan[i]
         credit=str(meta.get("credit") or item["source"])
         back,front,cover=layout(item,i,photo,credit,work)
         if i==0:cover.save(work/"cover.jpg",quality=94)
-        provenance.append({"kind":meta.get("origin") if meta.get("origin")=="original_ai_illustration" else "licensed_source_photo" if photo is not None else "original_editorial_graphic",
+        provenance.append({"kind":"licensed_source_photo" if photo is not None else "synthetic_test_graphic",
             "credit":credit if photo is not None else "",
             "url":urlsplit(meta.get("url",""))._replace(query="",fragment="").geturl(),
-            "permission":meta.get("permission","")})
+            "permission":meta.get("permission",""),"approved_url":meta.get("url",""),
+            "role":meta.get("role"),"series_id":meta.get("series_id"),"source_reference":meta.get("source_reference")})
         n=(narration_boundaries[i+1]-narration_boundaries[i] if narration_boundaries is not None else frames*(i+1)//4-frames*i//4)
         clip=work/f"slide-{i}.mp4"
         # gentle camera push + left/right text entrance; always settles inside safe margins.

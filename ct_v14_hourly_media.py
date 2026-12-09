@@ -469,11 +469,23 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
         subtitles = work / "subtitles.srt"
         subtitles.write_text("\n".join(blocks), encoding="utf-8")
         inputs, filters, used = [], [], set()
+        # Preserve registered cue-matched visuals, but schedule generated
+        # atmospheric backgrounds by narration time to avoid cue-count aliasing.
+        local_pool = []
+        if studio_scenes:
+            for value in studio_scenes.values():
+                if value.parent.parent.name == "local-scenes" and value not in local_pool:
+                    local_pool.append(value)
         input_count = 0
         for index, cue in enumerate(cues):
             image = work / f"shot_{index}.png"
             outro = not is_full_episode and index == len(cues)-1
             asset = studio_scenes.get(index) if studio_scenes and index > 0 and not outro else None
+            if asset and asset in local_pool and is_full_episode:
+                # Rotate at roughly 30-second intervals; no changes to exact
+                # scene registrations, narration or subtitle timing.
+                slot = int((boundaries[index] + boundaries[index+1]) / (2 * 24 * 30))
+                asset = local_pool[slot % len(local_pool)]
             shot_frames = boundaries[index + 1] - boundaries[index]
             stream = input_count
             if asset and asset.suffix == ".mp4":

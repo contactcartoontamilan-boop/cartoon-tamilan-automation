@@ -63,6 +63,12 @@ def faces(serif):
                    str(latin.with_name("DejaVuSans-Bold.ttf")),
                    str(tamil), str(latin),
                    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+                   "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+                   "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+                   "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf",
+                   "/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf",
+                   "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf",
+                   "/usr/share/fonts/truetype/noto/NotoSansGujarati-Regular.ttf",
                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
                    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"]
@@ -76,6 +82,15 @@ def display(value):
 def cached_font(path, pts):
     return font_at(path, pts)
 
+@lru_cache(maxsize=256)
+def fallback_face(char):
+    result=subprocess.run(["fc-match","-f","%{file}\\n",":charset=%x"%ord(char)],
+                          capture_output=True,text=True,check=True,timeout=8)
+    path=result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+    if path and Path(path).is_file() and covers(path,char):
+        return path
+    return None
+
 def font_runs(text, paths, pts):
     # Retain adjacent Tamil characters in a single RAQM run to preserve shaping.
     runs = []
@@ -83,7 +98,7 @@ def font_runs(text, paths, pts):
         if char in "\u200c\u200d" and runs:
             path = runs[-1][0]
         else:
-            path = next((p for p in paths if covers(p,char)), None)
+            path = next((p for p in paths if covers(p,char)), None) or fallback_face(char)
         if path is None:
             raise ValueError("Missing glyph U+%04X; hold for editorial review" % ord(char))
         if runs and runs[-1][0] == path:

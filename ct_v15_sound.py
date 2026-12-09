@@ -25,7 +25,7 @@ def pcm(path, rate):
     w.setparams((1,2,rate,0,"NONE","not compressed"))
     return w
 
-def original_bed(music_path, effects_path, boundaries, cues, mood, rate=24000):
+def original_bed(music_path, effects_path, boundaries, cues, mood, rate=24000, *, style="tamil", seed=""):
     frames = round(boundaries[-1]*rate/24)
     if not 0 < frames <= rate*7200 or len(boundaries)!=len(cues)+1:
         raise ValueError("Invalid or oversized sound timeline")
@@ -86,4 +86,14 @@ def original_bed(music_path, effects_path, boundaries, cues, mood, rate=24000):
             w.writeframesraw(effect);cursor=start+count
         silence(w,frames-cursor)
     loop.unlink()
+    from ct_v15_music_library import select_track
+    import json
+    # Use a separate candidate, so a failed library decode never corrupts the original.
+    candidate=Path(music_path).with_name("licensed-candidate.wav")
+    proof=select_track(mood,style,frames/rate,candidate,seed)
+    if proof:
+        candidate.replace(music_path)
+    else:
+        candidate.unlink(missing_ok=True)
+    Path(music_path).with_name("music-provenance.json").write_text(json.dumps(proof or {"kind":"original_synthesis","mood":mood,"style":"generic_cinematic"},ensure_ascii=False))
     return mood

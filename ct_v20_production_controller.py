@@ -101,7 +101,7 @@ def changed_runtime(old,new):
         if name in ALLOWED:
             if kind not in {"A","M"}:raise ValueError("Runtime deletion or rename")
             result.append((kind,name))
-        elif name.startswith(".github/") or name.startswith("ct_v20_") and name.endswith(("_install.sh","_controller.py")) or name in {"ct_v15_master_setup.sh","ct_v20_integrate_live.py","ct_v21_creative_controller.py","ct_v22_live_controller.py"}:
+        elif name.startswith(".github/") or name.startswith("ct_v20_") and name.endswith(("_install.sh","_controller.py")) or name in {"ct_v15_master_setup.sh","ct_v20_integrate_live.py","ct_v21_creative_controller.py","ct_v22_live_controller.py","ct_v23_studio_verifier.py"}:
             continue
         else:
             raise ValueError("New runtime path requires explicit review: "+name)

@@ -72,6 +72,10 @@ def display(value):
     # Remove invisible layout controls via clean; use plain ASCII separators.
     return clean(value).replace("·", " / ").replace("•", " / ").replace("→", " - ")
 
+@lru_cache(maxsize=128)
+def cached_font(path, pts):
+    return font_at(path, pts)
+
 def font_runs(text, paths, pts):
     # Retain adjacent Tamil characters in a single RAQM run to preserve shaping.
     runs = []
@@ -86,7 +90,7 @@ def font_runs(text, paths, pts):
             runs[-1] = (path, runs[-1][1]+char)
         else:
             runs.append((path,char))
-    return [(font_at(path,pts), value) for path,value in runs]
+    return [(cached_font(path,pts), value) for path,value in runs]
 
 def line_width(text, paths, pts):
     return sum(f.getlength(v) for f,v in font_runs(text,paths,pts))

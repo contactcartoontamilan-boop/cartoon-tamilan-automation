@@ -192,12 +192,29 @@ def main():
         result["news_designs"]=news_matrix(folder)
     except Exception as e:
         result["news_designs"]={"status":"hold","error_type":type(e).__name__}
+    # One contact sheet per platform lets the user compare all ten without
+    # opening each individual image; held cells are labelled, not hidden.
+    from PIL import ImageDraw
+    sheets=folder/"comparison";sheets.mkdir()
+    for kind,size in SIZES.items():
+        cellw=240;cellh=round(cellw*size[1]/size[0])
+        sheet=Image.new("RGB",(cellw*2+30,(cellh+32)*5+10),"#151922")
+        d=ImageDraw.Draw(sheet)
+        for idx,design in enumerate(DESIGNS):
+            x=10+(idx%2)*(cellw+10);y=10+(idx//2)*(cellh+32)
+            row=next(r for r in result["results"] if r["template"]==design[0] and r["platform_format"]==kind)
+            d.text((x,y),design[0]+" / "+row["technical_gate"],fill="white")
+            if row["technical_gate"]=="pass":
+                with Image.open(row["file"]) as image:
+                    sheet.paste(ImageOps.contain(image,(cellw,cellh)),(x,y+20))
+        sheet.save(sheets/(kind+".jpg"),quality=88)
     result["finished_at"]=utc()
     report=folder/"report.json";report.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
     archive=BASE/"Story_10_Designs.zip"
     temporary=folder/"export.zip"
     with zipfile.ZipFile(temporary,"w",compression=zipfile.ZIP_STORED) as z:
         z.write(report,"report.json")
+        for sheet in sheets.glob("*.jpg"):z.write(sheet,str(sheet.relative_to(folder)))
         for row in result["results"]:
             if row["technical_gate"]=="pass":
                 file=Path(row["file"]);z.write(file,str(file.relative_to(folder)))

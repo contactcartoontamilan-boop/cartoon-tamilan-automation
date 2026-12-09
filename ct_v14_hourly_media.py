@@ -539,7 +539,7 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             if mood_audio:
                 from ct_v15_sound import original_bed
                 from ct_v15_visual import theme_for
-                original_bed(music_path,effects_path,boundaries,cues,theme_for(series_name+" "+str(story.get("title",""))))
+                original_bed(music_path,effects_path,boundaries,cues,theme_for(series_name+" "+str(story.get("title",""))), style="tamil", seed=str(story.get("link","")))
             else:
                 _create_reel_sound_design(music_path, effects_path, boundaries, cues)
         if voiced:
@@ -582,6 +582,8 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                 _v15_master_rendered_audio(work / output_name)
             _require_audio(work / output_name)
             (work / "narration.wav").replace(folder / "narration.wav")
+        if (work / "music-provenance.json").is_file():
+            (work / "music-provenance.json").replace(folder / "music-provenance.json")
         subtitles.replace(folder / "subtitles.srt")
         (work / output_name).replace(folder / output_name)
     return folder / output_name

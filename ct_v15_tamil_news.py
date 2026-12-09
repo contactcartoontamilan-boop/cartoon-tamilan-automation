@@ -15,6 +15,32 @@ LANGUAGES = {"tamil":"தமிழ்","hindi":"இந்தி","english":"ஆ�
 class UnsupportedHeadline(ValueError):
     """Editorial hold, not a transient renderer failure."""
 
+# Explicit headline-only translations; these are not independent fact verification.
+# Do not infer missing dates, regions, cast names, or music rights.
+REVIEWED_HEADLINES = [
+    ["Are You a Landmine, Chihara-san? Anime Reveals New Trailer, Cast, Theme Song Info","Are You a Landmine, Chihara-san?","புதிய டிரெய்லர்","புதிய டிரெய்லர், நடிகர்கள் மற்றும் தீம் பாடல் குறித்த தகவல்கள் வெளியாகியுள்ளதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["Fairy Tail - Episode 085 (S13E13) [English Dub]","Fairy Tail","ஆங்கில டப்பிங்","எபிசோடு 85 (சீசன் 13, எபிசோடு 13) ஆங்கில டப்பிங் எனத் தலைப்பில் குறிப்பிடப்பட்டுள்ளது."],
+    ["Ghost of Tsushima Legends Anime First Look Trailer Revealed","Ghost of Tsushima Legends","முதல் பார்வை டிரெய்லர்","அனிமே தொடரின் முதல் பார்வை டிரெய்லர் வெளியாகியுள்ளதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["Godzilla x Kong: Supernova Film Reveals Teaser Trailer, Poster","Godzilla x Kong: Supernova","டீசர் மற்றும் போஸ்டர்","திரைப்படத்தின் டீசர் டிரெய்லர் மற்றும் போஸ்டர் வெளியாகியுள்ளதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["Golden Kamuy Anime Runaway Train Arc Confirms Theatrical Run, TV Special","Golden Kamuy","Runaway Train Arc","திரையரங்க வெளியீடு மற்றும் தொலைக்காட்சி சிறப்பு நிகழ்ச்சி உறுதி செய்யப்பட்டுள்ளதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["MARRIAGETOXIN Season 2 Anime Teases Gero Family Arc in New Mission Trailer, Visual","MARRIAGETOXIN","சீசன் 2","ஜெரோ குடும்பக் கதைப்பகுதி குறித்த புதிய மிஷன் டிரெய்லர் மற்றும் விஷுவல் வெளியாகியுள்ளதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["Magic Knight Rayearth Anime Reveals Cour 2 Premiere Date, Visual","Magic Knight Rayearth","இரண்டாம் பகுதி","இரண்டாம் ஒளிபரப்புப் பகுதியின் தொடக்க தேதி மற்றும் விஷுவல் குறித்த அறிவிப்பு வந்துள்ளதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["SSS-Class Revival Hunter Unveils Opening Theme Song, Premiere Date in New Trailer","SSS-Class Revival Hunter","புதிய டிரெய்லர்","புதிய டிரெய்லரில் தொடக்கப் பாடல் மற்றும் வெளியீட்டுத் தேதி பற்றிய தகவல் இருப்பதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["Sonic the Hedgehog 4 Travels Through Time in 1st Trailer","Sonic the Hedgehog 4","முதல் டிரெய்லர்","முதல் டிரெய்லரில் காலப் பயணம் இடம்பெறுவதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["The Apothecary Diaries: The Late Lady’s Treasure Anime Movie Worldwide Release Dates Announced","The Apothecary Diaries: The Late Lady’s Treasure","உலகளாவிய வெளியீடு","அனிமே திரைப்படத்தின் உலகளாவிய வெளியீட்டுத் தேதிகள் அறிவிக்கப்பட்டுள்ளதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["The Fable Season 2 Anime Trailer Previews Opening Theme Song by Reol","The Fable","சீசன் 2","சீசன் 2 டிரெய்லரில் Reol கலைஞரின் தொடக்கப் பாடல் முன்னோட்டம் இடம்பெற்றுள்ளதாகத் தலைப்பு தெரிவிக்கிறது."],
+    ["《The Detective Is Already Dead Season 2》 - Preview of Episode 10","The Detective Is Already Dead","சீசன் 2 — எபிசோடு 10","இரண்டாவது சீசனின் எபிசோடு 10 முன்னோட்டம் எனத் தலைப்பில் குறிப்பிடப்பட்டுள்ளது."],
+]
+
+def reviewed_key(text):
+    return clean(text).casefold().replace("’", "'").replace("‘", "'").replace("–", "-").replace("—", "-")
+
+def reviewed_headline(headline):
+    for original,title,label,fact in REVIEWED_HEADLINES:
+        if reviewed_key(original)==reviewed_key(headline):
+            return title,f"{title} — {label}",fact,"கூடுதல் விவரங்களை மூல அறிவிப்பில் பார்க்கலாம்.",None
+    return None
+
 def international_headline(headline):
     # Preserve the official English title when supplied by the Chinese studio.
     match=re.fullmatch(r"EP([1-9]\d{0,3})\s+Preview\s+预告\s*\|\s*(?:MULTI SUB\s+)?《[^》]+》\s*([A-Za-z0-9][^|]{1,160}?)\s*\|\s*腾讯视频\s*[-–]\s*动漫(?:\s*\|\s*MULTI SUB)?",headline,re.I)
@@ -60,7 +86,7 @@ def script(item, today=None):
     season_date=re.fullmatch(
         rf"(.+?) Season ([1-9]\d?) (?:Premieres|Will Premiere|Debuts) on ({MONTH}) (\d{{1,2}})(?:,? (\d{{4}}))?[.!]?",headline,re.I)
     release=None
-    international=international_headline(headline)
+    international=reviewed_headline(headline) or international_headline(headline)
     if international:
         title,heading,fact,detail,release=international
     elif season_date:
@@ -141,4 +167,11 @@ if __name__=="__main__":
     for headline,expected,release in rows:
         q=script(dict(base,headline=headline))
         assert expected in q["heading"] and q["release_date"]==release
+    for original,title,label,fact in REVIEWED_HEADLINES:
+        q=script(dict(base,headline=original))
+        assert q["title"]==title and q["facts"][0]==fact
+        assert q["release_date"] is None
+    try:script(dict(base,headline="Unrelated random clip"))
+    except UnsupportedHeadline:pass
+    else:raise AssertionError("Unsupported headline accepted")
     print("TAMIL_NEWS_RULE_TEST_PASS")

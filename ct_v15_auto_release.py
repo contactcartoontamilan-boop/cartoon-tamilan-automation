@@ -85,12 +85,42 @@ def main():
     os.environ.update(CT_V15_NEWS_MOTION="true",CT_V15_VISUAL_PROFILE="editorial",
         CT_V15_NEWS_PHOTO_RIGHTS=str(out/"empty-rights.json"),
         CT_V15_MUSIC_LIBRARY=str(out/"empty-music"),ENABLE_AI_MEDIA_API="false",
-        HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",DRY_RUN="true")
+        HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",DRY_RUN="true",CT_V15_TAMIL_NEWS="false")
     stage("animated_news_smoke",news)
     def tamil_news_rules():
         command([sys.executable,src/"ct_v15_tamil_news.py"],"tamil-news-rules.log",30)
         return {"scope":"supported headline patterns only; no general translation or voice approval"}
     stage("tamil_news_rules",tamil_news_rules)
+    def narrated_news():
+        # Fresh process: module-level profile flags are read at import time.
+        env=os.environ.copy()
+        env.update(CT_V15_TAMIL_NEWS="true",CT_V14_REEL_VOICE="indic_tiny",
+            CT_V15_AUTO_LOCAL_SCENES="true",CT_TAMIL_VOICE_SPEED="1.3")
+        code="""import json, sys
+from pathlib import Path
+from ct_v15_master_pilot import tamil_model
+import os
+os.environ["CT_TAMIL_MODEL_DIR"]=str(tamil_model(Path(sys.argv[1])))
+from ct_v14_news_media import render_bulletin, bulletin_text
+item={"headline":"Example Anime Premieres on December 27, 2026, Will Stream on Example Service",
+      "source":"Synthetic test","source_link":"https://example.invalid/narrated-test",
+      "category":"anime","studio_video":False,
+      "published_at":"2026-01-01T00:00:00+00:00","photo_candidates":[]}
+movie=render_bulletin(item,Path(sys.argv[2]))
+q=json.loads((movie.parent/"media.json").read_text())
+assert q["audio"]=="tamil_narration_with_music" and q["slide_count"]==4
+assert q["licensed_photo_count"]==0 and len(q["narration_boundaries"])==5
+assert "27 டிசம்பர் 2026" in bulletin_text(item)[2]
+print("NARRATED_NEWS_TECHNICAL_SMOKE_PASS")
+"""
+        command([sys.executable,"-c",code,live,out/"narrated-news"],"narrated-news.log",900,env=env)
+        return {"synthetic_test":True,"scope":"render, voice track, dates, metadata; not pronunciation or factual approval"}
+    if report["stages"]["resources"]["status"]=="pass":
+        stage("narrated_news_smoke",narrated_news)
+    else:
+        report["stages"]["narrated_news_smoke"]={"status":"hold","detail":"storage guard"}
+        save()
+
     def repair():
         files=sorted((root/"runs").glob("*/report.json"),reverse=True)
         if not files:raise ValueError("Missing previous pilot")

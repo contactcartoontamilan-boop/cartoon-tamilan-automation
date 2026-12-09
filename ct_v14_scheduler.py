@@ -159,10 +159,6 @@ def _prepare_bundle(folder, story, kind, platforms, cycle):
 
     # A verified queue is the final on-disk checkpoint before the schedule commit.
     index = folder / "social_queue.json"
-    # Keep both the existing production limit and the stricter local-scenes guard.
-    if not index.is_file() and os.getenv("CT_V15_AUTO_LOCAL_SCENES", "").lower() == "true":
-        from ct_v15_auto_scenes import disk_guard
-        disk_guard(folder.parent if folder.parent.is_dir() else Path.cwd())
     if index.is_file():
         queue = json.loads(index.read_text(encoding="utf-8"))
     else:
@@ -170,6 +166,9 @@ def _prepare_bundle(folder, story, kind, platforms, cycle):
         disk = shutil.disk_usage(Path("."))
         if disk.used / disk.total >= 0.80:
             raise ValueError("Storage protection: disk usage >= 80%")
+        if os.getenv("CT_V15_AUTO_LOCAL_SCENES", "").lower() == "true":
+            from ct_v15_auto_scenes import disk_guard
+            disk_guard(folder.parent if folder.parent.is_dir() else Path.cwd())
         preview = prepare_image_posts(outdir=folder, story=story, repost_round=cycle)
         if preview["stories_prepared"] != 1:
             failures = preview.get("failures") or []

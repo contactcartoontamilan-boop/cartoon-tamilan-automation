@@ -105,7 +105,7 @@ def local_cutaways(story_url, cues, theme, target, existing=None):
         existing[i] = images[((i-1)//2) % len(images)]
     return existing
 
-def technical_gate(reel, full, target, *, instagram=None):
+def technical_gate(reel, full, target, *, instagram=None, youtube_short=None):
     """Hold a new bundle for technical errors or warnings; never approve semantics."""
     from ct_v15_creative_review import video_review
     target = Path(target)
@@ -116,6 +116,8 @@ def technical_gate(reel, full, target, *, instagram=None):
     videos = [("reel", reel, False,9/16),("full_episode", full, True,16/9)]
     if instagram is not None:
         videos.append(("instagram_feed_video",instagram,False,4/5))
+    if youtube_short is not None:
+        videos.append(("youtube_short",youtube_short,False,9/16))
     for name, path, is_full, aspect in videos:
         q = video_review(Path(path), {}, qa, name, is_full, aspect=aspect)
         report[name] = q

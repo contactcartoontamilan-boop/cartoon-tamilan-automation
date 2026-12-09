@@ -408,6 +408,7 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
     require_tamil_shaping()
 
     series_name, episode_badge = episode_labels(story)
+    youtube_short = output_name == "youtube_short_9x16.mp4" and not is_full_episode
     opening = f"{series_name}. {episode_badge}."
     palettes = (
         ("#102A43", "#65D6C4"),
@@ -424,6 +425,9 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
     body_cues = _split_cues(source_text, 105)
     if is_full_episode:
         cues = [opening, *body_cues]
+    elif youtube_short:
+        # Use the chapter opening verbatim for the teaser, with a YouTube-specific CTA.
+        cues = [opening, *body_cues, "முழு எபிசோடையும் கார்ட்டூன் தமிழன் யூடியூப் சேனலில் பாருங்கள். அடுத்த கதைக்குச் சந்தா செலுத்துங்கள்."]
     else:
         cues = [opening, *body_cues, REEL_OUTRO]
 
@@ -477,6 +481,8 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                 if value.parent.parent.name == "local-scenes" and value not in local_pool:
                     local_pool.append(value)
         input_count = 0
+        if youtube_short:
+            series_accent = "#FFD166"
         for index, cue in enumerate(cues):
             image = work / f"shot_{index}.png"
             outro = not is_full_episode and index == len(cues)-1
@@ -752,16 +758,13 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 narration_text=chapter, output_name="instagram_video_4x5.mp4",
                 output_size=(720, 900), studio_scenes=studio_scenes,
             )
-            # The same vertical master is valid for YouTube Shorts; keep a named copy
-            # and matching sidecars so it can be queued independently per platform.
+            # Render independently for YouTube rather than copying Instagram.
             shorts_dir = target / "youtube_shorts"
-            shorts_dir.mkdir(parents=True, exist_ok=True)
-            short_path = shorts_dir / "youtube_short_9x16.mp4"
-            shutil.copy2(reel_path, short_path)
-            for sidecar in ("narration.wav", "subtitles.srt"):
-                source_sidecar = reel_dir / sidecar
-                if source_sidecar.is_file():
-                    shutil.copy2(source_sidecar, shorts_dir / sidecar)
+            short_path = _episode_reel(
+                story, poster, shorts_dir, min(reel_seconds, 75), scene_dir,
+                narration_text=chapter, output_name="youtube_short_9x16.mp4",
+                studio_scenes=studio_scenes,
+            )
             long_seconds = max(60, min(3600, len(full_episode_chapter) // 12))
             long_path = _episode_reel(
                 story, poster, long_dir, long_seconds, scene_dir,
@@ -772,6 +775,8 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
             if v15_auto:
                 from ct_v15_auto_scenes import technical_gate
                 technical_gate(reel_path, long_path, target, instagram=instagram_path)
+                if _sha(short_path) == _sha(reel_path):
+                    raise ValueError("YouTube Short must be independently edited")
             video_path = reel_path
             outputs = (video_path, instagram_path, short_path, long_path)
             if any(not path.is_relative_to(root) or not path.is_file()

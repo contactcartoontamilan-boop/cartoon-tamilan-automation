@@ -135,6 +135,10 @@ def _voice_timeline(cues, seconds, work, scene_dir, *, short=False):
     if provider == "indic_tiny":
         import sys
         configured_model_dir = os.getenv("CT_TAMIL_MODEL_DIR", "").strip()
+        if os.getenv("CT_V15_AUTO_LOCAL_SCENES", "").lower() == "true":
+            from ct_v15_master_pilot import tamil_model
+            configured_model_dir = str(tamil_model(Path.cwd()))
+            os.environ["CT_TAMIL_MODEL_DIR"] = configured_model_dir
         if configured_model_dir:
             model_dir = Path(configured_model_dir).expanduser().resolve(strict=True)
         else:
@@ -488,7 +492,13 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                 continue
             if asset:
                 with Image.open(asset) as source:
-                    frame = ImageOps.pad(source.convert("RGB"), frame_size, color="#0b1420")
+                    if cinematic and asset.parent.parent.name == "local-scenes":
+                        # Atmospheric scenes have no subject to crop. Fill the entire frame.
+                        from PIL import ImageEnhance, ImageFilter
+                        frame = ImageOps.fit(source.convert("RGB"), frame_size, method=Image.Resampling.LANCZOS)
+                        frame = ImageEnhance.Contrast(frame).enhance(1.06).filter(ImageFilter.UnsharpMask(radius=1.3,percent=65,threshold=3))
+                    else:
+                        frame = ImageOps.pad(source.convert("RGB"), frame_size, color="#0b1420")
             else:
                 _scene_picture(index, cue, artwork, scene_dir, image, used, frame_size)
                 with Image.open(image) as source:
@@ -506,14 +516,20 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
         sequence = "".join(f"[s{i}]" for i in range(len(cues)))
         filters.append(sequence + f"concat=n={len(cues)}:v=1:a=0[out]")
         audio = ["-an"]
-        sound_design_enabled = (
+        mood_audio = os.getenv("CT_V15_MOOD_AUDIO", "").lower() == "true"
+        sound_design_enabled = voiced and (mood_audio or (
             not is_full_episode
             and os.getenv("CT_V14_REEL_SOUND_DESIGN_ENABLED", "true").lower() == "true"
-        )
+        ))
         music_path = work / "music_bed.wav"
         effects_path = work / "scene_effects.wav"
         if sound_design_enabled:
-            _create_reel_sound_design(music_path, effects_path, boundaries, cues)
+            if mood_audio:
+                from ct_v15_sound import original_bed
+                from ct_v15_visual import theme_for
+                original_bed(music_path,effects_path,boundaries,cues,theme_for(series_name+" "+str(story.get("title",""))))
+            else:
+                _create_reel_sound_design(music_path, effects_path, boundaries, cues)
         if voiced:
             inputs.extend(["-i", "narration.wav"])
             voice_index = input_count
@@ -741,7 +757,7 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
             )
             if v15_auto:
                 from ct_v15_auto_scenes import technical_gate
-                technical_gate(reel_path, long_path, target)
+                technical_gate(reel_path, long_path, target, instagram=instagram_path)
             video_path = reel_path
             outputs = (video_path, instagram_path, short_path, long_path)
             if any(not path.is_relative_to(root) or not path.is_file()

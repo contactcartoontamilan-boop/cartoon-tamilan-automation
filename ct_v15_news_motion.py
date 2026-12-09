@@ -55,6 +55,51 @@ def permitted_photos(item,candidates):
         if len(result)==4:break
     return result
 
+def illustrated_news(item,work,slots,used=()):
+    """Original anime-inspired editorial imagery, never claimed as show footage."""
+    import fcntl
+    from tempfile import TemporaryDirectory
+    from ct_v15_auto_scenes import AI,verify
+    cli=AI/"stable-diffusion.cpp/build/bin/sd-cli"
+    model=AI/"models/sdxs.safetensors"
+    if not os.access(cli,os.X_OK) or not model.is_file():
+        raise ValueError("News illustrations unavailable; hold instead of empty slide")
+    category=item.get("category","animation")
+    subject={
+        "anime":"anime illustration, Japanese animation production studio aesthetic",
+        "donghua":"Chinese fantasy animation-inspired illustration, painted scenery",
+        "animation":"cinematic animated film illustration, richly painted environment"
+    }.get(category,"cinematic animation-inspired illustration")
+    scenes=("cinematic establishing shot, atmospheric city skyline at blue hour, dramatic depth",
+            "close-up of an illuminated film reel and animation drawing desk, warm light, shallow depth of field",
+            "wide shot of a modern cinema auditorium, luminous screen with abstract color, no readable content",
+            "cinematic landscape, sunset horizon and glowing studio windows, sophisticated color grading")
+    result={}
+    seen=list(used)
+    seed=int(hashlib.sha256(item["source_link"].encode()).hexdigest()[:8],16)
+    with (AI/"image-test.lock").open("a") as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise ValueError("Local image engine busy; defer illustrated news")
+        for i in slots:
+            disk_guard(work)
+            for retry in range(2):
+                with TemporaryDirectory(dir=work) as temp:
+                    p=Path(temp)/"image.png"
+                    prompt=(subject+", "+scenes[i]+", professional film lighting, rich composition, detailed original artwork, no recognizable franchise character, no logos, no words, no watermark")
+                    try:
+                        subprocess.run([str(cli),"-m",str(model),"-p",prompt,
+                            "-W","512","-H","512","--cfg-scale","1","--steps","1",
+                            "--seed",str((seed+i*7919+retry)%2147483647),"-t","2","-o",str(p)],
+                            check=True,timeout=150,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        sig=verify(p)
+                        if any((sig^old).bit_count()<=9 for old in seen):raise ValueError("Repeated visual")
+                        with Image.open(p) as im:art=im.convert("RGB")
+                        result[i]=(art,{"origin":"original_ai_illustration","credit":"AI illustration / not official footage","url":""})
+                        seen.append(sig);break
+                    except (OSError,ValueError,subprocess.SubprocessError):
+                        if retry==1:raise ValueError("News image quality failed; hold this bulletin")
+    return result
+
 def layout(item,index,photo,credit,work):
     w,h=SIZE
     seed=int(hashlib.sha256(item["source_link"].encode()).hexdigest()[:8],16)
@@ -63,11 +108,11 @@ def layout(item,index,photo,credit,work):
     draw=ImageDraw.Draw(background)
     # Vary editorial composition; preserve actual source image boundaries.
     if photo is not None:
-        hero=(w,1000 if index%2==0 else 850)
+        hero=(w,1080 if index%2==0 else 1020)
         soft=ImageOps.fit(photo,hero).filter(ImageFilter.GaussianBlur(30))
-        background.paste(ImageEnhance.Brightness(soft).enhance(.38),(0,150))
-        art=ImageOps.contain(photo,hero)
-        background.paste(art,((w-art.width)//2,150+(hero[1]-art.height)//2))
+        background.paste(ImageEnhance.Brightness(soft).enhance(.52),(0,0))
+        art=ImageOps.contain(photo,hero,Image.Resampling.LANCZOS)
+        background.paste(art,((w-art.width)//2,80+(hero[1]-art.height)//2))
     else:
         # Deliberately graphic, not an AI reconstruction of an announced show.
         for k in range(8):
@@ -88,7 +133,7 @@ def layout(item,index,photo,credit,work):
     stamp=datetime.fromisoformat(item["published_at"]).astimezone(ZoneInfo("Asia/Kolkata"))
     title=fit(item["headline"],110)
     if not title:raise ValueError("Missing news headline")
-    add("CARTOON TAMILAN",80,180,790,80,44,1,accent)
+    add("CARTOON TAMILAN",80,270,790,70,36,1,accent)
     add(f"{index+1:02d} / 04",80,1020,760,100,42,1,accent)
     # Only facts supplied by this exact official item, no guessed release dates or plot.
     sections=[
@@ -104,7 +149,9 @@ def layout(item,index,photo,credit,work):
                     ("கூடுதல் தகவல்",script["facts"][1]),
                     ("அதிகாரப்பூர்வ மூலம்",script["source"]+" / CartoonTamilan.in")]
     heading,value=sections[index]
-    y=add(heading,80,1180,780,110,42,2,accent)+25
+    if index and item.get("tamil_script"):
+        heading=fit(item["tamil_script"]["title"],65)+" / "+heading
+    y=add(heading,80,1150,780,145,36,3,accent)+16
     y=add(value,80,y,780,330,74 if index!=0 else 60,4,"#ffffff",index==0)+22
     footer=credit if photo is not None else "EDITORIAL GRAPHIC"
     if y>1590:raise ValueError("News text exceeds safe area")
@@ -124,13 +171,17 @@ def motion_bulletin(item,photos,work,seconds,*,narration_boundaries=None):
             raise ValueError("Invalid narration timeline")
         frames=narration_boundaries[-1]
     clips=[]; provenance=[]
+    generated={}
+    # Keep synthetic release smoke tests lightweight; live bulletins may not use shapes-only fallback.
+    if len(photos)<4 and os.getenv("DRY_RUN","true").lower()=="false":
+        generated=illustrated_news(item,work,range(len(photos),4),[visual_signature(p) for p,m in photos])
     for i in range(4):
         disk_guard(work)
-        photo,meta=photos[i] if i<len(photos) else (None,{})
+        photo,meta=photos[i] if i<len(photos) else generated.get(i,(None,{}))
         credit=str(meta.get("credit") or item["source"])
         back,front,cover=layout(item,i,photo,credit,work)
         if i==0:cover.save(work/"cover.jpg",quality=94)
-        provenance.append({"kind":"licensed_source_photo" if photo is not None else "original_editorial_graphic",
+        provenance.append({"kind":meta.get("origin") if meta.get("origin")=="original_ai_illustration" else "licensed_source_photo" if photo is not None else "original_editorial_graphic",
             "credit":credit if photo is not None else "",
             "url":urlsplit(meta.get("url",""))._replace(query="",fragment="").geturl(),
             "permission":meta.get("permission","")})
@@ -138,7 +189,7 @@ def motion_bulletin(item,photos,work,seconds,*,narration_boundaries=None):
         clip=work/f"slide-{i}.mp4"
         # gentle camera push + left/right text entrance; always settles inside safe margins.
         x="if(lt(t,0.45),-40*(1-t/0.45),0)" if i%2==0 else "if(lt(t,0.45),40*(1-t/0.45),0)"
-        vf=("[0:v]zoompan=z='1+0.025*on/"+str(n)+"':x='iw/2-iw/zoom/2':"
+        vf=("[0:v]zoompan=z='1+0.06*on/"+str(n)+"':x='iw/2-iw/zoom/2':"
             "y='ih/2-ih/zoom/2':d="+str(n)+":s=1080x1920:fps=24,setsar=1[bg];"
             "[bg][1:v]overlay=x='"+x+"':y=0:eof_action=repeat:format=auto,format=yuv420p[v]")
         subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-i",str(back),"-i",str(front),
@@ -152,7 +203,7 @@ def motion_bulletin(item,photos,work,seconds,*,narration_boundaries=None):
     if narration_boundaries is not None:
         mux += ["-i",str(work/"narration.wav"),"-stream_loop","-1","-i",str(work/"instrumental.wav"),
                 "-filter_complex_threads","1","-filter_complex",
-                "[1:a]aresample=48000,aformat=channel_layouts=stereo[voice];[2:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.18[bed];[voice][bed]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-2:LRA=8[a]",
+                "[1:a]aresample=48000,aformat=channel_layouts=stereo,highpass=f=75,acompressor=threshold=0.1:ratio=2:attack=12:release=180[voice];[voice]asplit=2[sc][mix];[2:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.15[bed];[bed][sc]sidechaincompress=threshold=0.035:ratio=4:attack=25:release=350[duck];[mix][duck]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-2:LRA=8[a]",
                 "-map","0:v:0","-map","[a]"]
     else:
         mux += ["-i",str(work/"instrumental.wav"),"-map","0:v:0","-map","1:a:0","-af","loudnorm=I=-16:TP=-2:LRA=8"]

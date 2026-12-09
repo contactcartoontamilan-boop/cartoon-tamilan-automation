@@ -152,6 +152,7 @@ def draft_worker(v,base,root):
         db.row_factory=sqlite3.Row
         rows=db.execute("SELECT i.*,a.candidates AS photo_candidates FROM items i LEFT JOIN item_photos a USING(source_link) WHERE julianday(published_at)>=julianday(?) ORDER BY published_at DESC LIMIT 24",((datetime.now(timezone.utc)-timedelta(days=3)).isoformat(),)).fetchall()
     holds=Counter()
+    discovery=None
     for row in rows:
         item=dict(row)
         try:item["tamil_script"]=script(item)
@@ -163,6 +164,10 @@ def draft_worker(v,base,root):
             raw=item.get("photo_candidates") or "[]"
             candidates=json.loads(raw) if isinstance(raw,str) else raw
         except (ValueError,TypeError):candidates=[]
+        if not official_records(item):
+            if discovery is None:discovery=(item,candidates)
+            holds["missing_registered_assets"]+=1
+            continue
         try:plan=official_plan(permitted_photos(item,candidates))
         except SourcePhotoUnavailable:
             holds["official_visual_hold"]+=1
@@ -170,10 +175,21 @@ def draft_worker(v,base,root):
             return {"status":"hold_official_visuals","holds":dict(holds),"discovery_candidates_only":True}
         decision=route(item)
         result=render(item,plan,folder)
-        manifest={"status":"draft_rendered","source_link":item["source_link"],"route":decision,"poster":result,
+        slides=[]
+        if decision["carousel_draft"]:
+            slides.append(result)
+            for i,fact in enumerate(item["tamil_script"].get("facts",[])[:2],1):
+                if not isinstance(fact,str) or not fact.strip():continue
+                copy=dict(item,tamil_script=dict(item["tamil_script"],heading=fact,release_date=None))
+                p=plan[i]
+                slides.append(render(copy,[p,plan[0]],folder/("slide-"+str(i)),kind="spotlight"))
+        manifest={"status":"draft_rendered","source_link":item["source_link"],"route":decision,"poster":result,"carousel":slides,
                   "subjective_quality_verified":False,"published":False}
         v.save(folder/"manifest.json",manifest)
         return manifest
+    if discovery:
+        try:permitted_photos(*discovery)
+        except SourcePhotoUnavailable:pass
     return {"status":"hold_no_recent_eligible_draft","holds":dict(holds)}
 
 def music_check():
@@ -225,8 +241,28 @@ def install():
     line="7,37 * * * * "+shlex.join([sys.executable,str(path),"--tick"])+" >> "+shlex.quote(str(BASE/"studio-verifier.log"))+" 2>&1 "+MARK
     if "%" in line:raise ValueError("Unexpected cron path")
     updated="\n".join([line if l.endswith(MARK) else l for l in before.splitlines()])+"\n"
-    with (BASE/"studio-verifier.lock").open("a") as lock:
+    with (BASE/"studio-verifier.lock").open("a") as lock, (BASE/"production-controller.lock").open("a") as ctl:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        fcntl.flock(ctl,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        controller=BASE/"production-controller.py"
+        def blob(rev,name):
+            return subprocess.check_output(["git","-C",str(LIVE),"show",rev+":"+name],timeout=30)
+        old=controller.read_bytes()
+        expected=blob("fa6bc089cce4704027a63db78ee0ba1d53d43405","ct_v20_production_controller.py")
+        desired=blob("7ed4b7bdf7ea9b75c24455dc7d3a2effcbaaea5e","ct_v20_production_controller.py")
+        anchor=b'"ct_v22_live_controller.py","ct_v23_studio_verifier.py"}'
+        if old!=desired:
+            if old!=expected or expected.count(anchor)!=1 or expected.replace(anchor,b'"ct_v22_live_controller.py","ct_v23_studio_verifier.py","ct_v30_studio_master.py"}',1)!=desired:
+                raise ValueError("Unexpected production controller version")
+            compile(desired,str(controller),"exec")
+            backup=BASE/("v30-controller-backup-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".py")
+            backup.write_bytes(old)
+            fd,tmp=tempfile.mkstemp(prefix="v30-controller-",dir=BASE)
+            try:
+                with os.fdopen(fd,"wb") as out:out.write(desired)
+                os.replace(tmp,controller)
+            finally:
+                if os.path.exists(tmp):os.unlink(tmp)
         if subprocess.check_output(["crontab","-l"],text=True,timeout=15)!=before:raise ValueError("Concurrent cron change")
         backup=BASE/("v30-cron-backup-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".txt")
         backup.write_text(before)

@@ -84,6 +84,21 @@ def _publish_one(row, media, journal):
     key = hashlib.sha256(link.encode()).hexdigest()
     item = dict(platform=row["platform"], story_url=link, story_title=row["headline"],
                 id=hashlib.sha256((row["platform"]+"\n"+link).encode()).hexdigest()[:24])
+    # A remote upload may have succeeded before the news metadata transaction
+    # committed. Reuse only an exact published journal receipt, never a guess.
+    path = Path(journal)
+    if path.is_file():
+        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=5)) as db:
+            prior = db.execute("SELECT status,remote_id FROM deliveries WHERE platform=? AND draft_id=? AND story_url=?",
+                               (item["platform"],item["id"],link)).fetchone()
+        saved = row.get("remote_id")
+        if prior and prior[1] and saved and str(saved)!=str(prior[1]):
+            return {"status":"needs_reconciliation","published":False,"error":"conflicting_remote_ids"}
+        if prior and prior[0]=="published" and prior[1]:
+            return {"status":"already_attempted","published":True,"remote_id":prior[1]}
+        if prior and prior[0]=="processing" and prior[1]:
+            return publish_verified_video(item, confirm=CONFIRMATION, journal=journal,
+                                          expected_remote_id=prior[1])
     if row["prior_status"] == "processing":
         return publish_verified_video(item, confirm=CONFIRMATION, journal=journal,
                                       expected_remote_id=row["remote_id"] or "")
@@ -168,9 +183,15 @@ def _deliver_job(db, row, now, media, journal):
                    "WHERE platform=? AND source_link=?",
                    (state, next_at, now.isoformat(), remote, reason, row["platform"], row["source_link"]))
         if evidence and remote and state in {"published", "processing"}:
-            db.execute("INSERT OR REPLACE INTO post_media VALUES (?,?,?,?,?,?,?)",
-                       (row["source_link"], row["platform"], remote, evidence["format"], evidence["photo_origin"],
-                        evidence["photo_host"], evidence["music_mood"]))
+            # Original graphics have no source hostname. Store an explicit empty
+            # hostname rather than SQL NULL; metadata failure must not undo a receipt.
+            try:
+                db.execute("INSERT OR REPLACE INTO post_media(source_link,platform,remote_id,format,photo_origin,photo_host,music_mood) VALUES (?,?,?,?,?,?,?)",
+                           (row["source_link"], row["platform"], remote, evidence["format"], evidence["photo_origin"],
+                            evidence.get("photo_host") or "", evidence["music_mood"]))
+            except (sqlite3.IntegrityError, KeyError, TypeError):
+                db.execute("UPDATE jobs SET reason='published_media_metadata_hold' WHERE platform=? AND source_link=?",
+                           (row["platform"],row["source_link"]))
         if row["platform"] == "youtube_short" and state == "preflight_wait" and reason == YOUTUBE_INVALID_GRANT:
             db.execute("INSERT OR REPLACE INTO pauses VALUES (?,?)", (row["platform"], next_at))
     return state

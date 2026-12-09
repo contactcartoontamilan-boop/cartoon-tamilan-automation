@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from PIL import Image, ImageStat
+from PIL import Image, ImageStat, ImageOps
 
 AI = Path.home() / "ct-ai"
 STYLES = {
@@ -37,7 +37,8 @@ def verify(p):
         im.load()
         if im.size != (512,512) or ImageStat.Stat(im.convert("L")).stddev[0] < 12:
             raise ValueError("Local image dimensions or contrast failed")
-        return hashlib.sha256(im.convert("RGB").tobytes()).hexdigest()
+        from ct_v15_creative_review import visual_signature
+        return visual_signature(ImageOps.fit(im.convert("RGB"),(1920,1080)))
 
 def local_cutaways(story_url, cues, theme, target, existing=None):
     """Preserve exact-cue imported artwork. Fill missing cues with atmospheric art.
@@ -54,7 +55,7 @@ def local_cutaways(story_url, cues, theme, target, existing=None):
         raise ValueError("V15 local SDXS engine/model unavailable")
     target = Path(target)
     disk_guard(target)
-    key = digest(json.dumps([story_url,cues,theme,"sdxs-512-2t-v1"],ensure_ascii=False))
+    key = digest(json.dumps([story_url,cues,theme,"sdxs-512-2t-perceptual-v2"],ensure_ascii=False))
     folder = target / "local-scenes" / key[:24]
     folder.mkdir(parents=True,exist_ok=True)
     style = STYLES.get(theme, STYLES["fantasy"])
@@ -71,7 +72,7 @@ def local_cutaways(story_url, cues, theme, target, existing=None):
             output = folder / f"mood-{j+1}.png"
             try:
                 sig = verify(output)
-                if sig in seen:
+                if any((sig ^ prior).bit_count() <= 9 for prior in seen):
                     raise ValueError("Duplicate cached scene")
             except (OSError,ValueError):
                 prompt = ("Cinematic detailed atmospheric film environment, "+scene+
@@ -89,7 +90,7 @@ def local_cutaways(story_url, cues, theme, target, existing=None):
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                 timeout=150,check=True)
                             sig=verify(p)
-                            if sig in seen:
+                            if any((sig ^ prior).bit_count() <= 9 for prior in seen):
                                 raise ValueError("Exact duplicate scene")
                             p.replace(output)
                             break
@@ -98,7 +99,8 @@ def local_cutaways(story_url, cues, theme, target, existing=None):
                                 raise ValueError("V15 local scene generation failed after retry")
             seen.add(sig)
             images.append(output.resolve())
-    # Rotate through cutaways every two cues; preserve manually registered scenes.
+    # Rotate through cutaways every two cues; preserve exact registered scenes.
+    # The renderer also distributes long-video cutaways by elapsed time.
     for i in missing:
         existing[i] = images[((i-1)//2) % len(images)]
     return existing

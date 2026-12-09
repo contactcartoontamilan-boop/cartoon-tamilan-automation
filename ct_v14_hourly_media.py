@@ -785,6 +785,9 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 "reel_caption": story_caption(
                     series_title, title, episode_number, story_url,
                     chapter=chapter, platform="instagram_reel"),
+                "facebook_reel_caption": story_caption(
+                    series_title, title, episode_number, story_url,
+                    chapter=chapter, platform="facebook_reel"),
                 "instagram_video_caption": story_caption(
                     series_title, title, episode_number, story_url,
                     chapter=chapter, platform="instagram_video"),

@@ -90,7 +90,9 @@ def story_caption(series, title, number, url, *, chapter="", platform="youtube_f
         heading += "\n" + subtitle
     full = platform == "youtube_full_episode"
     hook = excerpt(chapter)
-    body = "முழு அத்தியாயத்தின் தமிழ் கதை வாசிப்பு." if full else "இந்த அத்தியாயத்தின் ஒரு சிறிய முன்னோட்டம்."
+    body = ("முழு அத்தியாயத்தின் தமிழ் கதை வாசிப்பு." if full else
+            "இந்த அத்தியாயத்தை முழுமையாக இணையதளத்தில் படிக்கலாம்." if platform in {"instagram","facebook","x","linkedin","pinterest","youtube"} else
+            "இந்த அத்தியாயத்தின் ஒரு சிறிய முன்னோட்டம்.")
     if platform.startswith("instagram"):
         cta = "முழுக் கதையைப் படிக்க: Bio-வில் உள்ள CartoonTamilan.in இணைப்பைப் பயன்படுத்துங்கள்."
     elif platform == "youtube_short":

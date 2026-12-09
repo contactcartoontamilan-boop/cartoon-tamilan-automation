@@ -87,6 +87,10 @@ def main():
         CT_V15_MUSIC_LIBRARY=str(out/"empty-music"),ENABLE_AI_MEDIA_API="false",
         HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",DRY_RUN="true")
     stage("animated_news_smoke",news)
+    def tamil_news_rules():
+        command([sys.executable,src/"ct_v15_tamil_news.py"],"tamil-news-rules.log",30)
+        return {"scope":"supported headline patterns only; no general translation or voice approval"}
+    stage("tamil_news_rules",tamil_news_rules)
     def repair():
         files=sorted((root/"runs").glob("*/report.json"),reverse=True)
         if not files:raise ValueError("Missing previous pilot")
@@ -131,7 +135,9 @@ def main():
     report["finished_at"]=datetime.now(timezone.utc).isoformat()
     report["remaining"]=["Production migration and verified-cleanup activation",
         "Semantic story/voice/character/rights validation","Actual licensed music inventory and verified trend data",
-        "Local language model and advanced editor compatibility","Marketing analytics integration"]
+        "Local language model and advanced editor compatibility","Marketing analytics integration",
+        "Tamil news narration end-to-end QA and broad multilingual article translation",
+        "Independent YouTube Shorts end-to-end QA and news-platform routing"]
     save()
     print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
     return 0 if report["ready_for_deployment_review"] else 1

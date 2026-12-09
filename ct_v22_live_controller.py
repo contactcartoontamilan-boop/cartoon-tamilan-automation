@@ -14,7 +14,8 @@ NEW="ae16984f16f429fa4c0702444ece6bc8f63e05be"
 MIN="35ec6de0e04acb434a95d62f16055e6d215ae192"
 FILES={"ct_v14_news_publish.py","ct_v14_news_media.py","ct_v15_news_motion.py",
        "ct_v15_visual.py","ct_v14_hourly_media.py","ct_v15_sound.py","ct_v22_official_visuals.py"}
-TOOLING={"ct_v20_news_rowfix_controller.py","ct_v21_creative_controller.py","ct_v20_production_controller.py"}
+TOOLING={"ct_v20_news_rowfix_controller.py","ct_v20_news_receiptfix_controller.py",
+         "ct_v21_creative_controller.py","ct_v21_creative_preview_controller.py","ct_v20_production_controller.py"}
 def main():
     os.umask(0o077)
     controller=BASE/"production-controller.py"

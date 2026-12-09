@@ -22,6 +22,8 @@ def music_mood(headline):
 
 def make_music(item, path):
     mood = music_mood(item["headline"])
+    from ct_v15_music_library import family
+    style = family(item["headline"]+" "+item.get("source",""))
     bpm, tonic, minor = {"reflective": (68, 55, True), "warm": (82, 55, False),
                          "playful": (108, 60, False), "adventure": (106, 53, True),
                          "cinematic": (94, 55, False)}[mood]
@@ -61,6 +63,18 @@ def make_music(item, path):
             if mood in ("playful", "adventure") and i%2:
                 note(tonic+12+chord[1], when+beat/2, beat*0.58, 0.065, 0.32)
         note(tonic+chord[0]-12, start, beat*2.8, 0.19, 0.5)
+        if mood != "reflective" and style in ("tamil","indian","hollywood"):
+            # Original percussion accents; no samples or existing melodies.
+            offsets=(0,1.5,2,3.5) if style in ("tamil","indian") else (0,2.5)
+            for j,offset in enumerate(offsets):
+                pos=round((start+offset*beat)*rate)
+                count=min(round(rate*.18),len(mix)-pos)
+                if count<=0:continue
+                tt=np.arange(count)/rate
+                f=95 if j%2 else 58
+                hit=.075*np.sin(2*np.pi*f*tt+1.1*np.sin(2*np.pi*43*tt))*np.exp(-24*tt)
+                hit*=np.minimum(1,tt/.008)
+                mix[pos:pos+count]+=hit[:,None]
     t = np.arange(len(mix))/rate
     mix *= (np.minimum(1,t/0.45)*np.minimum(1,(duration-t)/1.15))[:,None]
     mix *= 0.61 / max(0.01,float(np.abs(mix).max()))

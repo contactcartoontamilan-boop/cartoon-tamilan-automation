@@ -509,7 +509,11 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                 )
                 continue
             if asset:
-                with Image.open(asset) as source:
+                image_source=asset
+                if cinematic and asset.parent.parent.name == "local-scenes":
+                    from ct_v15_enhance import enhanced
+                    image_source=enhanced(asset)
+                with Image.open(image_source) as source:
                     if cinematic and asset.parent.parent.name == "local-scenes":
                         # Atmospheric scenes have no subject to crop. Fill the entire frame.
                         from PIL import ImageEnhance, ImageFilter

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter
@@ -248,7 +249,7 @@ def _layout(draw, title, tamil_font, latin_font_path, width, height, safe_x,
 
 def render_one(source, title, destination, kind="instagram_feed",
                focus=(0.5, 0.42), brand="CartoonTamilan.in",
-               cta=None, palette_index=0):
+               cta=None, palette_index=0, genre=""):
     if kind not in SIZES:
         raise ValueError("Unknown platform format")
     if not isinstance(title, str) or not title.strip() or len(title) > 150:
@@ -258,6 +259,10 @@ def render_one(source, title, destination, kind="instagram_feed",
     w, h = SIZES[kind]
     style = PALETTES[palette_index % len(PALETTES)]
     cta = cta or CTA_BY_KIND[kind]
+    if os.getenv("CT_V15_VISUAL_PROFILE") == "editorial":
+        from ct_v15_visual import render_artwork
+        return render_artwork(source, title, destination, (w,h), hint=genre,
+                              footer=cta, focus=focus, seed=str(palette_index))
     # Measure layout first; only the uncovered artwork viewport needs an image.
     canvas = Image.new("RGBA", (w, h), style["ink"])
     d = ImageDraw.Draw(canvas)
@@ -349,7 +354,7 @@ def render_pack(artwork, title, outdir, story_url="", focus=(0.5, 0.42),
         file = output / (kind + ".jpg")
         renders[kind] = render_one(
             source, title, file, kind=kind, focus=focus,
-            palette_index=seed + list(SIZES).index(kind),
+            palette_index=seed + list(SIZES).index(kind), genre=genre,
         )
     result = {
         "assets": renders, "art_source": str(source),

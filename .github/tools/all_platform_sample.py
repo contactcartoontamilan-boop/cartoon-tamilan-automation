@@ -102,10 +102,9 @@ def run():
                 file=inside(work,row["image_file"])
                 with Image.open(file) as im:
                     im.verify()
-                with Image.open(file) as im:
-                    size=list(im.size)
-                report["outputs"][row["platform"]+"_poster"]={"file":str(file),"dimensions":size,"technical_status":"decoded",
-                    "source":"existing owned story artwork","published":False}
+                from ct_v15_creative_review import image_review
+                check,_=image_review(file,row)
+                report["outputs"][row["platform"]+"_poster"]=dict(check,technical_status="decoded",source="existing owned story artwork",published=False)
             if p.get("stories_prepared")!=1:
                 report["errors"].append({"stage":"poster","reason":"no_unique_story_prepared"})
             else:
@@ -147,6 +146,12 @@ def run():
         checkpoint()
         # News is independent; missing rights do not block the original story test.
         try:
+            from importlib.util import spec_from_file_location,module_from_spec
+            hd=BASE/"studio-hd-reviewed.py"
+            if hd.is_file():
+                spec=spec_from_file_location("ct_v22_official_visuals",hd)
+                approved=module_from_spec(spec);spec.loader.exec_module(approved)
+                sys.modules["ct_v22_official_visuals"]=approved
             from ct_v22_official_visuals import official_records,POSTER,OTHER
             from ct_v15_tamil_news import script
             from ct_v14_news_media import render_bulletin

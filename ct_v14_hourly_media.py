@@ -101,6 +101,17 @@ def _speak_mixed_tamil(neural, spoken, path):
     spoken = spoken.replace("CartoonTamilan.in", "கார்ட்டூன் தமிழன் டாட் இன்")
     from ct_v20_intelligence import speech_text
     spoken = speech_text(spoken)
+    # Pronunciation aliases are speech-only; never change canonical title or caption.
+    for original, phonetic in (
+        ("The Apothecary Diaries","தி அபாதகரி டைரீஸ்"),
+        ("A New Way for Sanctification","அ நியூ வே ஃபார் சான்டிஃபிகேஷன்"),
+        ("The Heavenly Fate Villain","தி ஹெவன்லி ஃபேட் வில்லன்"),
+        ("Fire Emblem","ஃபயர் எம்ப்ளம்"),
+        ("Golden Portal","கோல்டன் போர்டல்"),
+        ("Expansion Pass","எக்ஸ்பான்ஷன் பாஸ்"),
+        ("DLC","டி எல் சி"),
+    ):
+        spoken=re.sub(r"(?<![A-Za-z])"+re.escape(original)+r"(?![A-Za-z])",lambda _:phonetic,spoken,flags=re.I)
     latin = r"[A-Za-z]+(?:[ .'-]+[A-Za-z]+)*"
     if not re.search(latin, spoken):
         neural.save_wav(neural.synthesize(spoken, voice="female", seed=0), str(path))
@@ -198,7 +209,7 @@ def _voice_timeline(cues, seconds, work, scene_dir, *, short=False):
             samples = clip.readframes(count)
             if count < rate // 8 or max((abs(v) for v in array("h", samples)), default=0) < 200:
                 raise ValueError(f"Narration missing or silent for cue {index+1}")
-            return rate, max(60, math.ceil(24 * count / rate) + 10), samples
+            return rate, max(36, math.ceil(24 * count / rate) + (9 if sentence_end(cues[index]) else 5)), samples
 
     selected, boundaries = [], [0]
     outro = make_clip(len(cues) - 1) if short else None
@@ -492,7 +503,7 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             if asset and asset in local_pool and is_full_episode:
                 # Rotate at roughly 30-second intervals; no changes to exact
                 # scene registrations, narration or subtitle timing.
-                slot = int((boundaries[index] + boundaries[index+1]) / (2 * 24 * 30))
+                slot = int((boundaries[index] + boundaries[index+1]) / (2 * 24 * 14))
                 asset = local_pool[slot % len(local_pool)]
             shot_frames = boundaries[index + 1] - boundaries[index]
             stream = input_count
@@ -533,8 +544,8 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
             inputs.extend(["-i", image.name])
             input_count += 1
             filters.append(
-                f"[{stream}:v]zoompan=z='1+0.04*on/{shot_frames}':"
-                f"x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d={shot_frames}:"
+                f"[{stream}:v]zoompan=z='1+0.055*on/{shot_frames}':"
+                f"x='(iw-iw/zoom)*{0.36 if index%2==0 else 0.64}':y='ih/2-ih/zoom/2':d={shot_frames}:"
                 f"s={frame_width}x{frame_height}:fps=24,setsar=1,format=yuv420p[s{index}]"
             )
         sequence = "".join(f"[s{i}]" for i in range(len(cues)))
@@ -562,14 +573,14 @@ def _episode_reel(story: dict, artwork: Path, folder: Path, seconds: int,
                 music_index = voice_index + 1
                 effects_index = voice_index + 2
                 filters.append(
-                    f"[{voice_index}:a]highpass=f=65,"
-                    "loudnorm=I=-17:TP=-1.5:LRA=8,"
+                    f"[{voice_index}:a]highpass=f=75,acompressor=threshold=0.1:ratio=2:attack=12:release=180,"
+                    "loudnorm=I=-16:TP=-2:LRA=7,"
                     "pan=stereo|c0=c0|c1=c0[voice_src];"
                     "[voice_src]asplit=2[voice_sc][voice_mix];"
-                    f"[{music_index}:a]volume=1.5,pan=stereo|c0=c0|c1=c0[music];"
-                    "[music][voice_sc]sidechaincompress=threshold=0.04:ratio=3:"
-                    "attack=30:release=650[ducked_music];"
-                    f"[{effects_index}:a]volume=1.0,pan=stereo|c0=c0|c1=c0[sfx];"
+                    f"[{music_index}:a]volume=0.8,pan=stereo|c0=c0|c1=c0[music];"
+                    "[music][voice_sc]sidechaincompress=threshold=0.035:ratio=4:"
+                    "attack=25:release=350[ducked_music];"
+                    f"[{effects_index}:a]volume=0.65,pan=stereo|c0=c0|c1=c0[sfx];"
                     "[ducked_music][sfx]amix=inputs=2:duration=first:weights='1 1'[bed_sfx];"
                     "[bed_sfx][voice_mix]amix=inputs=2:duration=first:weights='1 1',"
                     "loudnorm=I=-16:TP=-1.5:LRA=8[aout]"

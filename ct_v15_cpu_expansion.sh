@@ -41,8 +41,31 @@ writer(){
    printf '%s  %s\n' "$hash" "$model.part" | sha256sum -c || return 1
    mv "$model.part" "$model" || return 1
  fi
- timeout 180 nice -n 10 "$src/build/bin/llama-cli" -m "$model" -t 2 -c 1024 -n 32 --single-turn -p 'Write a short English headline about a fictional animation trailer.' > "$ROOT/writer-smoke.txt" 2>"$ROOT/writer-smoke.log" </dev/null || return 1
- test -s "$ROOT/writer-smoke.txt"
+ # Capture terminal-oriented llama-cli output without a controlling terminal.
+ # The previous interactive test could generate text but leave stdout empty.
+ local cli="$src/build/bin/llama-cli"
+ local help
+ help=$("$cli" --help 2>&1) || true
+ local -a flags=(--single-turn)
+ if [[ "$help" == *"--simple-io"* ]]; then flags+=(--simple-io); fi
+ if [[ "$help" == *"--no-display-prompt"* ]]; then flags+=(--no-display-prompt); fi
+ local rc=0
+ timeout 180 setsid nice -n 10 "$cli" -m "$model" -t 2 -c 1024 -n 32 "${flags[@]}" -p 'Write a short English headline about a fictional animation trailer.' > "$ROOT/writer-smoke.log" 2>&1 </dev/null || rc=$?
+ if ((rc != 0)); then report "Writer inference exit: $rc"; return 1; fi
+ # Require measured generation throughput, not just the CLI banner or prompt.
+ python3 - "$ROOT/writer-smoke.log" "$ROOT/writer-smoke.txt" <<'PY'
+import re,sys
+from pathlib import Path
+s=Path(sys.argv[1]).read_text(errors="replace")
+s=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]","",s)
+rates=re.findall(r"Generation:\s*([0-9.]+)\s*t/s",s,re.I)
+if not rates:
+    rates=re.findall(r"(?m)^.*?eval time\s*=.*?/\s*([1-9][0-9]*)\s+runs",s)
+if not rates or not any(float(x)>0 for x in rates):
+    raise SystemExit("No measured generation in captured output")
+Path(sys.argv[2]).write_text(s)
+print("WRITER_GENERATION_TELEMETRY_PASS")
+PY
 }
 upscale(){
  guard || return 1

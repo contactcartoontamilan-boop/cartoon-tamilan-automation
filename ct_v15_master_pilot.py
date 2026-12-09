@@ -48,7 +48,7 @@ def safe_file(root, relative):
         raise ValueError("Asset outside selected folder")
     return p
 
-def choose(live):
+def choose(live, source=None):
     from v12_story_reader import owned_story_url
     root = (live / "output/v14/image_posts").resolve()
     jobs = read_json(live / "data/v14_scheduled_posts.json")["jobs"]
@@ -59,7 +59,7 @@ def choose(live):
         bundle = j.get("bundle")
         if j.get("platform") not in ("youtube_full_episode","youtube_short","instagram_reel"):
             continue
-        if states.get(j.get("id")) == "published" or not isinstance(bundle,str) or not BUNDLE.fullmatch(bundle):
+        if (not source and states.get(j.get("id")) == "published") or not isinstance(bundle,str) or not BUNDLE.fullmatch(bundle):
             continue
         folder = (root / bundle).resolve()
         if not folder.is_relative_to(root):
@@ -71,7 +71,7 @@ def choose(live):
                 manifest = read_json(manifest_path)
                 story = manifest["story"]
                 link = story.get("link")
-                if link != j.get("story_url") or not owned_story_url(link):
+                if link != j.get("story_url") or (source and link != source) or not owned_story_url(link):
                     continue
                 if not str(story.get("episode_number") or j.get("episode_number") or "").isdigit():
                     continue
@@ -93,25 +93,63 @@ def command(args, logfile, timeout):
         subprocess.run([str(x) for x in args], stdout=log, stderr=subprocess.STDOUT, timeout=timeout, check=True)
 
 def tamil_model(live):
-    # Only read the one non-secret local model setting; no .env shell evaluation.
-    value = os.environ.get("CT_TAMIL_MODEL_DIR","")
-    if not value:
-        try:
-            from dotenv import dotenv_values
-            value = dotenv_values(live/".env", interpolate=False).get("CT_TAMIL_MODEL_DIR") or ""
-        except ImportError:
-            pass
+    """Find either the older module file or the actual package directory."""
+    import sys
+    value = os.environ.get("CT_TAMIL_MODEL_DIR", "")
+    settings = {}
+    try:
+        from dotenv import dotenv_values
+        settings = dotenv_values(live/".env", interpolate=False)
+    except ImportError:
+        # Read only the literal model path when python-dotenv is unavailable.
+        if (live/".env").is_file():
+            for line in (live/".env").read_text(encoding="utf-8").splitlines():
+                m = re.fullmatch(r"\s*(?:export\s+)?CT_TAMIL_MODEL_DIR\s*=\s*(.*?)\s*",line)
+                if m:
+                    settings["CT_TAMIL_MODEL_DIR"] = m.group(1).strip("'\"")
+    value = value or settings.get("CT_TAMIL_MODEL_DIR") or ""
+    candidates = []
     if value:
-        p = Path(value).expanduser()
-        if not p.is_absolute():
-            p = live / p
-        if (p/"indic_tiny_tts.py").is_file():
-            return p.resolve()
-    base = Path.home()/".cache/huggingface/hub/models--sulabhkatiyar--indic-tiny-tts-tamil/snapshots"
-    matches = sorted(base.glob("*/indic_tiny_tts.py"))
-    if matches:
-        return matches[-1].parent.resolve()
-    raise ValueError("Cached local Tamil TTS model not found; no cloud fallback")
+        p = Path(os.path.expandvars(value)).expanduser()
+        candidates.append(p if p.is_absolute() else live/p)
+    caches = [Path.home()/".cache/huggingface/hub"]
+    for key in ("HF_HUB_CACHE","HUGGINGFACE_HUB_CACHE"):
+        v = os.environ.get(key) or settings.get(key)
+        if v:
+            caches.append(Path(os.path.expandvars(v)).expanduser())
+    v = os.environ.get("HF_HOME") or settings.get("HF_HOME")
+    if v:
+        caches.append(Path(os.path.expandvars(v)).expanduser()/"hub")
+    for cache in caches:
+        base = cache/"models--sulabhkatiyar--indic-tiny-tts-tamil/snapshots"
+        if base.is_dir():
+            candidates.extend(sorted(base.iterdir(), key=lambda p:p.stat().st_mtime, reverse=True))
+    # Common explicit installation directories, not an unbounded disk scan.
+    for root in (AI/"models",live/"models",AI/"free-stack",live/"private"):
+        if root.is_dir():
+            candidates.extend(root.glob("*tamil*"))
+            candidates.extend(root.glob("*/*tamil*"))
+    def usable(p):
+        return p.is_dir() and ((p/"indic_tiny_tts.py").is_file() or
+            (p/"indic_tiny_tts/__init__.py").is_file()) and (p/"onnx").is_dir()
+    for candidate in candidates:
+        if usable(candidate):
+            return candidate.resolve()
+    # A public model-file download only, not a paid inference API.
+    # Keep the existing renderer's pinned revision and do not send account tokens.
+    guard(ROOT)
+    script = ("from huggingface_hub import snapshot_download; "
+              "print(snapshot_download('sulabhkatiyar/indic-tiny-tts-tamil', "
+              "revision='c3a32ec', token=False, "
+              "ignore_patterns=['*.safetensors','samples/*','assets/*']))")
+    env = os.environ.copy()
+    env.update(HF_HUB_OFFLINE="0", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
+    result = subprocess.run([sys.executable,"-c",script],env=env,
+                            capture_output=True,text=True,timeout=300,check=True)
+    p = Path(result.stdout.strip().splitlines()[-1])
+    if usable(p):
+        return p.resolve()
+    raise ValueError("Tamil model package or ONNX weights not found")
 
 def generate(out, mood, seed):
     cli = AI/"stable-diffusion.cpp/build/bin/sd-cli"
@@ -150,7 +188,8 @@ def normalize(s):
 
 def voice_sample(out, reel_dir):
     cli = STACK/"whisper.cpp/build/bin/whisper-cli"
-    model = STACK/"ggml-tiny.bin"
+    options=[STACK/"ggml-tiny.bin", STACK/"whisper.cpp/models/ggml-tiny.bin",STACK/"models/ggml-tiny.bin"]
+    model=next((p for p in options if p.is_file()),options[0])
     if not os.access(cli,os.X_OK) or not model.is_file():
         raise ValueError("Local Whisper unavailable")
     wav = out/"voice-sample.wav"
@@ -166,6 +205,7 @@ def voice_sample(out, reel_dir):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--live",type=Path,required=True)
+    p.add_argument("--resume",type=Path,help="Resume an existing pilot after voice hold")
     args=p.parse_args()
     live=args.live.resolve(strict=True)
     ROOT.mkdir(parents=True,exist_ok=True)
@@ -177,11 +217,24 @@ def main():
                 raise SystemExit("Creative or installation process busy; no duplicate run")
         guard(ROOT)
         out=ROOT/"runs"/datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        out.mkdir(parents=True,exist_ok=False)
+        if args.resume:
+            out=args.resume.expanduser().resolve(strict=True)
+            if out.parent != (ROOT/"runs").resolve() or not out.is_dir():
+                raise ValueError("Resume must be an existing pilot run")
+        else:
+            out.mkdir(parents=True,exist_ok=False)
         report={"mode":"isolated_pilot","published":False,"stages":{},
                 "limitations":["No semantic visual/anatomy approval","No character consistency guarantee",
                                "Original synthesized BGM, not licensed trending tracks",
                                "No live queue changes or automatic production deployment"]}
+        if args.resume:
+            previous=read_json(out/"report.json")
+            if previous.get("mode")!="isolated_pilot" or previous.get("published") is not False:
+                raise ValueError("Not an isolated pilot report")
+            for key in ("episode_source","editorial","local_mood_art","posters"):
+                if previous.get("stages",{}).get(key,{}).get("status")!="pass":
+                    raise ValueError("Resume requires completed source, editorial, images and posters")
+            report=previous
         def save():
             temp=out/"report.tmp"
             temp.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
@@ -196,6 +249,8 @@ def main():
                 return result
             except Exception as exc:
                 report["stages"][name]={"status":"hold","error_type":type(exc).__name__}
+                if name=="voice_setup":
+                    report["stages"][name]["diagnostic"]=("local model search, pinned model download or synthesis failed; inspect model package and ONNX files")
                 # Errors may contain local paths or URLs, so avoid printing exception text.
                 save()
                 print(name+": HOLD ("+type(exc).__name__+")",flush=True)
@@ -215,7 +270,10 @@ def main():
         from ct_v15_creative_review import video_review
         selected={}
         def select_story():
-            story,art=choose(live)
+            prior=report["stages"].get("episode_source",{}).get("result",{})
+            story,art=choose(live,prior.get("source") if args.resume else None)
+            if args.resume and (story["episode_number"] != prior["episode"] or story["title"] != prior["title"]):
+                raise ValueError("Source identity changed; no automatic replacement")
             chapter=_chapter_text(story["link"])
             cues=_split_cues(chapter,105)
             if not cues or len(cues)>150:
@@ -237,19 +295,45 @@ def main():
                     for name in ("instagram","instagram_reel","facebook","facebook_reel","youtube_short","youtube_full_episode")}}
             (out/"editorial.json").write_text(json.dumps(result,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
             return {"file":"editorial.json"}
-        stage("editorial",editorial)
-        images=stage("local_mood_art",lambda:generate(out,mood,seed))
+        if args.resume:
+            images=report["stages"]["local_mood_art"]["result"]
+            for item in images:
+                path=safe_file(out,item["file"])
+                with Image.open(path,formats=("PNG",)) as im:
+                    im.load()
+                    if im.size!=(512,512):
+                        raise ValueError("Saved scene dimensions changed")
+            for name in ("feed.jpg","reel-cover.jpg","thumbnail.jpg"):
+                with Image.open(safe_file(out,name)) as im:
+                    im.verify()
+            print("REUSED: existing AI images and posters",flush=True)
+            # Source may have been edited since the first run; refresh captions from it.
+            stage("editorial",editorial)
+        else:
+            stage("editorial",editorial)
+            images=stage("local_mood_art",lambda:generate(out,mood,seed))
         def posters():
             # Keep the actual series artwork rather than substituting a random protagonist.
             return [render_artwork(selected["art"],series,out/(name+".jpg"),size,hint=mood,label=badge,
                                    footer="CartoonTamilan.in")
                     for name,size in (("feed",(1080,1350)),("reel-cover",(1080,1920)),("thumbnail",(1280,720)))]
-        stage("posters",posters)
+        if not args.resume:
+            stage("posters",posters)
         def voice_ready():
             os.environ["CT_TAMIL_MODEL_DIR"]=str(tamil_model(live))
-            return {"provider":"cached local indic_tiny","speed":1.3}
+            import sys
+            import wave
+            sys.path.insert(0,os.environ["CT_TAMIL_MODEL_DIR"])
+            from indic_tiny_tts import TinyTTSOnnx
+            neural=TinyTTSOnnx.from_pretrained(os.environ["CT_TAMIL_MODEL_DIR"])
+            sample=out/"voice-smoke.wav"
+            neural.save_wav(neural.synthesize("வணக்கம். கார்ட்டூன் தமிழனின் தமிழ் கதை.",voice="female",seed=0),str(sample))
+            with wave.open(str(sample),"rb") as audio:
+                if audio.getnframes()<12000 or audio.getnchannels()!=1:
+                    raise ValueError("Voice smoke test produced invalid audio")
+            return {"provider":"local indic_tiny","speed":1.3,"smoke_test":"wav generated"}
         voice=stage("voice_setup",voice_ready)
-        scenes=out/"empty-scenes"; scenes.mkdir()
+        scenes=out/"empty-scenes"; scenes.mkdir(exist_ok=True)
         # Distribute verified distinct mood images over source cue indices.
         # They are atmospheric cutaways, not factual illustrations of the plot.
         artmap={}

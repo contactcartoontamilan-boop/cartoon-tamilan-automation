@@ -141,6 +141,8 @@ def report(root):
         "actions": actions,
         "note": "Advisory only; no commands executed, no provider permissions checked and no files deleted.",
     }
+    from ct_v20_youtube_recovery import summary
+    result["youtube_news_recovery"] = summary(root)
     from ct_v20_intelligence import build
     result["intelligence"] = build(root, result, now=clock)
     return result

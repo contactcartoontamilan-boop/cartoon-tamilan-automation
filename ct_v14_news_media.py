@@ -17,7 +17,8 @@ from ct_v14_news_music import make_music
 from ct_v14_news_photos import source_photo
 
 EDITORIAL = os.getenv("CT_V15_VISUAL_PROFILE") == "editorial"
-FORMAT = "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
+MOTION = os.getenv("CT_V15_NEWS_MOTION", "").lower() == "true"
+FORMAT = "source-motion-four-v15" if MOTION else "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
 
 BEATS = {"anime": ("அனிமே", "AnimeNews"), "donghua": ("டோங்ஹுவா", "DonghuaNews"),
          "animation": ("அனிமேஷன்", "AnimationNews")}
@@ -133,13 +134,24 @@ def render_bulletin(item, folder):
         supplied = item.get("photo_candidates") or []
         if isinstance(supplied, str):
             supplied = json.loads(supplied)
-        photo, source = source_photo(item, supplied)
+        if MOTION:
+            from ct_v15_news_motion import permitted_photos
+            photos = permitted_photos(item, supplied)
+            source = photos[0][1] if photos else {"origin":"original_editorial_graphic","url":"","credit":""}
+        else:
+            photo, source = source_photo(item, supplied)
         with TemporaryDirectory(dir=folder) as tmp:
             work = Path(tmp)
-            _card(item, photo, work/"cover.jpg")
+            if not MOTION:
+                _card(item, photo, work/"cover.jpg")
             mood, seconds = make_music(item, work/"instrumental.wav")
             target = work/"bulletin.mp4"
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-loop", "1", "-framerate", "24",
+            if MOTION:
+                from ct_v15_news_motion import motion_bulletin
+                beat, label, _ = bulletin_text(item)
+                provenance = motion_bulletin(dict(item,motion_beat=beat,motion_label=label),photos,work,seconds)
+            else:
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-loop", "1", "-framerate", "24",
                             "-i", str(work/"cover.jpg"), "-i", str(work/"instrumental.wav"),
                             "-map", "0:v:0", "-map", "1:a:0", "-t", f"{seconds:.3f}",
                             "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-threads", "2",
@@ -153,6 +165,10 @@ def render_bulletin(item, folder):
                       "photo_credit": source.get("credit") or item["source"], "audio": "instrumental_only",
                       "music_mood": mood, "seconds": round(seconds,2),
                       "cover_sha256": hashlib.sha256((work/"cover.jpg").read_bytes()).hexdigest()}
+            if MOTION:
+                record.update(slides=provenance,slide_count=4,licensed_photo_count=len(photos),motion_text=True)
+                if not photos:
+                    record["photo_credit"] = ""
             (work/"media.json").write_text(json.dumps(record, ensure_ascii=False)+"\n", encoding="utf-8")
             (work/"cover.jpg").replace(cover)
             target.replace(movie)

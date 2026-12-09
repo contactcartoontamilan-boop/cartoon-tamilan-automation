@@ -99,6 +99,8 @@ def _speak_mixed_tamil(neural, spoken, path):
     """Keep Tamil on the configured model and read embedded English terms locally."""
     spoken = spoken.replace("CartoonTamilan Official YouTube Channel", "கார்ட்டூன் தமிழன் யூடியூப் சேனல்")
     spoken = spoken.replace("CartoonTamilan.in", "கார்ட்டூன் தமிழன் டாட் இன்")
+    from ct_v20_intelligence import speech_text
+    spoken = speech_text(spoken)
     latin = r"[A-Za-z]+(?:[ .'-]+[A-Za-z]+)*"
     if not re.search(latin, spoken):
         neural.save_wav(neural.synthesize(spoken, voice="female", seed=0), str(path))
@@ -763,9 +765,10 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
                 output_size=(720, 900), studio_scenes=studio_scenes,
             )
             # Render independently for YouTube rather than copying Instagram.
+            from ct_v20_intelligence import profile
             shorts_dir = target / "youtube_shorts"
             short_path = _episode_reel(
-                story, poster, shorts_dir, min(reel_seconds, 75), scene_dir,
+                story, poster, shorts_dir, min(reel_seconds, profile("youtube_short")["target_seconds"]), scene_dir,
                 narration_text=chapter, output_name="youtube_short_9x16.mp4",
                 studio_scenes=studio_scenes,
             )

@@ -99,6 +99,12 @@ def _refresh_news_sources(sources, queue_path=Path("output/v12/news_review_queue
 def refresh_intelligence() -> dict:
     from ct_v14_news_publish import enabled
     now = datetime.now(IST)
+    audience = {"status":"not_collected"}
+    try:
+        from ct_v20_audience_collect import collect
+        audience = collect(now=now.astimezone(timezone.utc))
+    except Exception as exc:
+        audience = {"status":"hold","error_type":type(exc).__name__}
     state = {}
     if MARKER.is_file():
         try:
@@ -115,7 +121,7 @@ def refresh_intelligence() -> dict:
             if now - datetime.fromisoformat(stamp) < interval:
                 return {"status": "already_refreshed_this_interval" if enabled() else "already_refreshed_this_hour",
                         "news": state.get("news", {}),
-                        "analytics": state.get("analytics", {})}
+                        "analytics": state.get("analytics", {}), "audience": audience}
         except ValueError:
             pass
 
@@ -153,10 +159,10 @@ def refresh_intelligence() -> dict:
                                 "error_type": type(exc).__name__}
 
     state = {"refreshed_at": now.isoformat(), "news_config": config_version, "news": news_result,
-             "analytics": analytics_result}
+             "analytics": analytics_result, "audience": audience}
     MARKER.parent.mkdir(parents=True, exist_ok=True)
     temp = MARKER.with_suffix(MARKER.suffix + ".tmp")
     temp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8")
     temp.replace(MARKER)
-    return {"status": "refreshed", "news": news_result, "analytics": analytics_result}
+    return {"status": "refreshed", "news": news_result, "analytics": analytics_result, "audience": audience}

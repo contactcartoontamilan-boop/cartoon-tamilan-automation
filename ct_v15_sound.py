@@ -51,7 +51,19 @@ def original_bed(music_path, effects_path, boundaries, cues, mood, rate=24000, *
             low=math.sin(2*math.pi*bass*t)*envelope
             drum=math.sin(2*math.pi*58*t)*math.exp(-15*p)
             fade=min(1,i/(rate*.12),(loop_frames-1-i)/(rate*.12))
-            v=fade*(.045*pad*chord_edge+.022*lead+.027*low+.025*percussion*drum)
+            # Original rhythmic textures, not borrowed film melodies.
+            if style in ("tamil","indian"):
+                sub=(pos*2)%1
+                accent=(1.0 if int(pos*2)%8 in (0,3,4,7) else .35)
+                pluck=math.sin(2*math.pi*note*t)+.22*math.sin(6*math.pi*note*t)
+                hand=math.sin(2*math.pi*105*t+1.6*math.sin(2*math.pi*62*t))
+                v=fade*(.038*pad*chord_edge+.014*pluck*envelope+.028*low+
+                    .018*percussion*accent*hand*math.exp(-13*sub)+.016*percussion*drum)
+            elif style=="hollywood":
+                swell=(.5+.5*math.sin(math.pi*(pos%4)/4))
+                v=fade*(.052*pad*chord_edge*swell+.015*lead+.036*low+.035*percussion*drum)
+            else:
+                v=fade*(.045*pad*chord_edge+.022*lead+.027*low+.025*percussion*drum)
             data.extend(struct.pack("<h",int(max(-.9,min(.9,v))*32767)))
             if len(data)>=65536:
                 w.writeframesraw(data);data.clear()
@@ -95,5 +107,5 @@ def original_bed(music_path, effects_path, boundaries, cues, mood, rate=24000, *
         candidate.replace(music_path)
     else:
         candidate.unlink(missing_ok=True)
-    Path(music_path).with_name("music-provenance.json").write_text(json.dumps(proof or {"kind":"original_synthesis","mood":mood,"style":"generic_cinematic"},ensure_ascii=False))
+    Path(music_path).with_name("music-provenance.json").write_text(json.dumps(proof or {"kind":"original_synthesis","mood":mood,"style":style},ensure_ascii=False))
     return mood

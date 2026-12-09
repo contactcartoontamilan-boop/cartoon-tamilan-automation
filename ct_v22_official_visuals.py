@@ -165,4 +165,6 @@ def cached_official(item,record):
         r=by_url.get(s.get("approved_url"))
         if not r or s.get("kind")!="licensed_source_photo":return False
         if any(s.get(k)!=r.get(k) for k in ("role","series_id","permission","source_reference")):return False
-    return (slides[0]["role"] in POSTER|OTHER and len({s["approved_url"] for s in slides})>=2\n            and len({s["series_id"] for s in slides})==1\n            and (slides[0]["role"] in POSTER or slides[0].get("editorial_visual_label")=="series_reference"))
+    return (slides[0]["role"] in POSTER|OTHER and len({s["approved_url"] for s in slides})>=2
+            and len({s["series_id"] for s in slides})==1
+            and (slides[0]["role"] in POSTER or slides[0].get("editorial_visual_label")=="series_reference"))

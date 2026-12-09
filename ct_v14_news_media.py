@@ -19,7 +19,7 @@ from ct_v14_news_photos import source_photo
 EDITORIAL = os.getenv("CT_V15_VISUAL_PROFILE") == "editorial"
 MOTION = os.getenv("CT_V15_NEWS_MOTION", "").lower() == "true"
 TAMIL_NEWS = MOTION and os.getenv("CT_V15_TAMIL_NEWS", "").lower() == "true"
-FORMAT = "source-motion-tamil-illustrated-v21" if TAMIL_NEWS else "source-motion-four-v15" if MOTION else "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
+FORMAT = "source-motion-tamil-official-v22" if TAMIL_NEWS else "source-motion-four-v15" if MOTION else "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
 
 BEATS = {"anime": ("அனிமே", "AnimeNews"), "donghua": ("டோங்ஹுவா", "DonghuaNews"),
          "animation": ("அனிமேஷன்", "AnimationNews")}
@@ -120,6 +120,10 @@ def _card(item, photo, target):
 
 def render_bulletin(item, folder):
     item = dict(item)
+    from ct_v22_official_visuals import synthetic_item, cached_official
+    if not synthetic_item(item) and not TAMIL_NEWS:
+        from ct_v14_news_photos import SourcePhotoUnavailable
+        raise SourcePhotoUnavailable("Tamil official-visual renderer required")
     if TAMIL_NEWS:
         from ct_v15_tamil_news import script
         item["tamil_script"] = script(item)
@@ -138,15 +142,19 @@ def render_bulletin(item, folder):
             if (isinstance(cached, dict) and cached.get("format") == FORMAT
                     and cached.get("source_link") == item["source_link"]
                     and (not TAMIL_NEWS or cached.get("headline") == item["headline"])
+                    and cached_official(item,cached)
                     and movie.stat().st_size > 0 and cover.stat().st_size > 0):
                 return movie
         supplied = item.get("photo_candidates") or []
         if isinstance(supplied, str):
             supplied = json.loads(supplied)
         if MOTION:
-            from ct_v15_news_motion import permitted_photos
+            from ct_v15_news_motion import permitted_photos, official_plan
             photos = permitted_photos(item, supplied)
-            source = photos[0][1] if photos else {"origin":"original_editorial_graphic","url":"","credit":""}
+            if photos:
+                source=official_plan(photos)[0][1]
+            else:
+                source={"origin":"synthetic_test_graphic","url":"","credit":""}
         else:
             photo, source = source_photo(item, supplied)
         with TemporaryDirectory(dir=folder) as tmp:
@@ -197,6 +205,8 @@ def render_bulletin(item, folder):
                 record.update(slides=provenance,slide_count=4,licensed_photo_count=len(photos),motion_text=True,music_provenance=music_proof)
                 if not photos:
                     record["photo_credit"] = ""
+                if not cached_official(item,record):
+                    raise ValueError("Official source visual provenance validation failed")
             (work/"media.json").write_text(json.dumps(record, ensure_ascii=False)+"\n", encoding="utf-8")
             (work/"cover.jpg").replace(cover)
             target.replace(movie)

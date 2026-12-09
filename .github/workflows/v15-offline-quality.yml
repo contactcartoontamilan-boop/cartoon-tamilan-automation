@@ -91,3 +91,18 @@ jobs:
           assert i.experiments([dict(row,impressions=10,clicks=1) for row in rows])[0]["candidate"] is None
           print("TWELVE_WORKSTREAMS_TEST_PASS")
           PY
+      - name: Live scheduler activation rewrite safety
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from ct_v20_activate_candidate import rewrite
+          wrapper=Path("/home/ubuntu/ct-ai/v15-master/ct-v20-live-scheduler.py")
+          original="*/5 * * * * cd /home/ubuntu/project && .venv/bin/python ct_v14_scheduler.py --poll-seconds 0 >> /tmp/scheduler.log 2>&1\n"
+          other="*/30 * * * * python3 /tmp/v20-supervisor.py --tick\n"
+          assert rewrite(original+other,wrapper)==original.replace("ct_v14_scheduler.py",str(wrapper))+other
+          for bad in (original.replace("--poll-seconds 0",""),original+original,original.replace("ct_v14_scheduler.py","ct_v14_scheduler")):
+              try:rewrite(bad,wrapper)
+              except ValueError:pass
+              else:raise AssertionError("Unexpected scheduler accepted")
+          print("ACTIVATION_REWRITE_TEST_PASS")
+          PY

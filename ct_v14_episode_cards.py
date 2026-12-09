@@ -170,10 +170,23 @@ def subtitle_panel(size, cue):
     portrait = h > w
     left, right = int(w*.075), int(w*(.82 if portrait else .92))
     base = min(w, h)
-    top = int(h*(.605 if portrait else .64))
+    # Measure actual ink, rather than filling a fixed one-third-height box.
+    text_layer = Image.new("RGBA", size)
+    td = ImageDraw.Draw(text_layer)
+    _text(td, cue, left, 12, right-left, int(base*.042), 4, "white", bold=True)
+    bbox = text_layer.getbbox()
+    if not bbox:
+        return text_layer
+    cropped = text_layer.crop(bbox)
+    bottom = int(h*(.78 if portrait else .89))
+    pad = max(8, round(base*.016))
+    x = left + (right-left-cropped.width)//2
+    y = bottom - cropped.height
+    if y < int(h*.45):
+        raise ValueError("Subtitle exceeds mobile-safe region")
     panel = Image.new("RGBA", size)
     pd = ImageDraw.Draw(panel)
-    bottom = min(h-int(h*.075), top+int(base*.31))
-    pd.rounded_rectangle((left-16,top-9,right+12,bottom), radius=16, fill=(7,18,33,217))
-    _text(pd, cue, left, top+7, right-left, int(base*.042), 4, "white")
+    pd.rounded_rectangle((x-pad, y-pad, x+cropped.width+pad, bottom+pad),
+                         radius=pad, fill=(7,18,33,184))
+    panel.alpha_composite(cropped, (x,y))
     return panel

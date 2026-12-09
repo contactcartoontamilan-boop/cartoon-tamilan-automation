@@ -1,0 +1,17 @@
+name: V23 studio verification
+on:
+  push:
+    branches: [feature/v14-verified-media-lifecycle]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m py_compile ct_v23_studio_verifier.py
+      - run: python3 ct_v23_studio_verifier.py --self-test

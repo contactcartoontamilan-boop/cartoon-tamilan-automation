@@ -222,14 +222,24 @@ def run():
         import zipfile
         archive=BASE/"Character_Studio_Test.zip"
         temp=folder/"export.zip"
+        files=[]
+        for p in folder.rglob("*"):
+            if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(folder.resolve()):continue
+            if "reviewed-patch" in p.parts:continue
+            if p.suffix.lower() in {".mp4",".srt",".jpg",".jpeg",".png"} or p.name=="character-report.json":
+                files.append(p)
+        if shutil.disk_usage(BASE).free < sum(p.stat().st_size for p in files)+8*1024**3:
+            report["archive_status"]="hold_storage"
+            checkpoint()
+            return 1
+        report["archive_status"]="packaging"
+        checkpoint()
         with zipfile.ZipFile(temp,"w",compression=zipfile.ZIP_STORED) as z:
             z.write(folder/"report.json","quality-report.json")
-            for p in folder.rglob("*"):
-                if not p.is_file() or not p.resolve().is_relative_to(folder.resolve()):continue
-                if "reviewed-patch" in p.parts:continue
-                if p.suffix.lower() in {".mp4",".srt",".jpg",".jpeg",".png"} or p.name=="character-report.json":
-                    z.write(p,str(p.relative_to(folder)))
+            for p in files:z.write(p,str(p.relative_to(folder)))
         os.replace(temp,archive)
+        report["archive_status"]="created"
+        checkpoint()
         print("CHARACTER_STUDIO_ARCHIVE",archive,flush=True)
         print(json.dumps({"status":report["status"],"report":str(REPORT),"folder":str(folder),"outputs":list(report["outputs"]),"errors":report["errors"],"published":False},ensure_ascii=False))
         return 0

@@ -219,13 +219,15 @@ def prepare_social_queue(outdir: str | Path = "output/v14/image_posts",
                 "episode_number": media.get("episode_number"),
                 "youtube_title": video_title(
                     media.get("series_title"), media.get("story_title"),
-                    media.get("episode_number"), short=platform == "youtube_short"),
+                    media.get("episode_number"), short=platform in {"youtube_short", "youtube_shorts"}),
                 "cover_image_file": cover["file"] if cover else None,
                 "video_file": video_file,
                 "voice_file": (media.get("youtube_full_episode_voice_file")
                                if file_key == "youtube_full_episode_file"
                                else media.get("voice_file")),
-                "caption": media.get(caption_key),
+                "caption": (media.get({"facebook_reels": "facebook_reel_caption",
+                                       "youtube_shorts": "youtube_short_caption"}.get(platform, caption_key))
+                            or media.get(caption_key)),
                 "video_sha256": media.get(digest_key),
                 "status": video_status,
                 "video_validation_error": video_validation_error,

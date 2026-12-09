@@ -743,6 +743,8 @@ def _prepare_one_hourly_media(outdir: str | Path, story_url: str | None = None) 
             scene_dir = manifest_path.parent / "scenes"
             source_cues = _split_cues(chapter, 105)
             studio_scenes = episode_scenes(story_url, source_cues)
+            from ct_v20_intelligence import reference_scenes
+            studio_scenes = reference_scenes(story, source_cues, studio_scenes)
             v15_auto = os.getenv("CT_V15_AUTO_LOCAL_SCENES", "false").lower() == "true"
             if v15_auto:
                 if api_enabled or not os.getenv("CT_V14_LOCAL_VOICE_ENABLED", "true").lower() == "true":

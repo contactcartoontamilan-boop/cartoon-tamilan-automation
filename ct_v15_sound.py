@@ -1,0 +1,89 @@
+"""Original, offline mood music and bounded-memory sound effects for V15.
+No recordings, third-party songs, network or paid inference.
+"""
+import math
+from pathlib import Path
+import random
+import struct
+import subprocess
+import wave
+
+PROFILES = {
+    "action": (104, (45, 41, 43, 40), (0,3,7), .8),
+    "fantasy": (76, (45, 48, 41, 43), (0,3,7), .35),
+    "romance": (68, (48, 43, 45, 41), (0,4,7), .12),
+    "horror": (54, (45, 42, 40, 43), (0,3,6), .3),
+    "science": (92, (45, 48, 43, 40), (0,3,7), .45),
+    "comedy": (112, (48, 53, 55, 48), (0,4,7), .25),
+    "news": (96, (48, 45, 41, 43), (0,4,7), .3),
+}
+def hz(note):
+    return 440 * 2 ** ((note-69)/12)
+
+def pcm(path, rate):
+    w = wave.open(str(path),"wb")
+    w.setparams((1,2,rate,0,"NONE","not compressed"))
+    return w
+
+def original_bed(music_path, effects_path, boundaries, cues, mood, rate=24000):
+    frames = round(boundaries[-1]*rate/24)
+    if not 0 < frames <= rate*7200 or len(boundaries)!=len(cues)+1:
+        raise ValueError("Invalid or oversized sound timeline")
+    bpm, roots, intervals, percussion = PROFILES.get(mood,PROFILES["fantasy"])
+    beat=60/bpm
+    loop_frames=round(rate*beat*16)
+    loop=Path(music_path).with_name("original-loop.wav")
+    rng=random.Random(7821)
+    frequencies=[([hz(n+k) for k in intervals],hz(n-12)) for n in roots]
+    with pcm(loop,rate) as w:
+        data=bytearray()
+        for i in range(loop_frames):
+            t=i/rate
+            pos=t/beat
+            root=min(3,int(pos//4))
+            chord,bass=frequencies[root]
+            note=chord[int(pos*2)%3]*2
+            p=pos%1
+            envelope=min(1,p/.07)*math.exp(-4*p)
+            chord_edge=min(1,(pos%4)/.15,(4-pos%4)/.15)
+            pad=sum(math.sin(2*math.pi*f*t)+.13*math.sin(4*math.pi*f*t) for f in chord)/3
+            lead=math.sin(2*math.pi*note*t)*envelope
+            low=math.sin(2*math.pi*bass*t)*envelope
+            drum=math.sin(2*math.pi*58*t)*math.exp(-15*p)
+            fade=min(1,i/(rate*.12),(loop_frames-1-i)/(rate*.12))
+            v=fade*(.045*pad*chord_edge+.022*lead+.027*low+.025*percussion*drum)
+            data.extend(struct.pack("<h",int(max(-.9,min(.9,v))*32767)))
+            if len(data)>=65536:
+                w.writeframesraw(data);data.clear()
+        if data:w.writeframesraw(data)
+    # Loop only original generated material; FFmpeg streams rather than allocating a full song.
+    subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-stream_loop","-1","-i",str(loop),
+        "-t",str(frames/rate),"-af",f"afade=t=out:st={max(0,frames/rate-.6):.4f}:d=0.6",
+        "-ar",str(rate),"-ac","1","-c:a","pcm_s16le",str(music_path)],
+        check=True,timeout=max(60,round(frames/rate/2)))
+    def silence(w,n):
+        while n>0:
+            count=min(n,rate)
+            w.writeframesraw(bytes(count*2));n-=count
+    with pcm(effects_path,rate) as w:
+        cursor=0
+        for i,b in enumerate(boundaries[1:-1],1):
+            start=round(b*rate/24)
+            if start<cursor or start>=frames:continue
+            silence(w,start-cursor)
+            cue=cues[i].lower()
+            action=any(x in cue for x in ("போர்","சண்டை","வாள்","attack","fight"))
+            magic=any(x in cue for x in ("மாய","சக்தி","magic","power"))
+            count=min(round(rate*.35),frames-start)
+            effect=bytearray()
+            for j in range(count):
+                phase=j/max(1,count)
+                env=math.sin(math.pi*phase)**2
+                t=j/rate
+                f=75 if action else 540 if magic else 160
+                v=env*(.06*math.sin(2*math.pi*f*t)+.018*rng.uniform(-1,1))
+                effect.extend(struct.pack("<h",int(v*32767)))
+            w.writeframesraw(effect);cursor=start+count
+        silence(w,frames-cursor)
+    loop.unlink()
+    return mood

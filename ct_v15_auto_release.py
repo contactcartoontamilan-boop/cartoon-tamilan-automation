@@ -189,6 +189,13 @@ print("NARRATED_NEWS_TECHNICAL_SMOKE_PASS")
                     raise RuntimeError("Local patch needs reconciliation")
                 save()
             command(["git","-C",dest,"diff","--cached","--check"],"migration-check.log")
+            command([sys.executable,src/"ct_v15_youtube_migration_check.py",dest/"ct_v14_video_publish.py"],"youtube-cooldown-test.log",60)
+            report["youtube_cooldown_mock"]="pass"
+            # Preserve the merged candidate delta privately for a later deployment
+            # transaction; do not replace any production file here.
+            (out/"candidate-merged.patch").write_bytes(subprocess.check_output(
+                ["git","-C",str(dest),"diff","--cached","--binary"],timeout=30))
+            save()
             for f in dest.rglob("*.py"):
                 compile(f.read_bytes(),str(f),"exec")
         finally:

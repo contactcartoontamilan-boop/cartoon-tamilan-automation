@@ -33,6 +33,7 @@ else
    if ! nice -n 15 bash ct_v15_free_stack_install.sh; then failed=1; fi
 fi
 if ! nice -n 15 bash ct_v15_cpu_expansion.sh; then failed=1; fi
+if ! nice -n 15 bash ct_v20_translation_install.sh; then echo "TRANSLATION_ENGINE_HOLD"; failed=1; fi
 flock -u 9
 exec 9>&-
 if ! nice -n 15 "$LIVE/.venv/bin/python" -u ct_v15_auto_release.py --live "$LIVE" --commit "$COMMIT"; then failed=1; fi

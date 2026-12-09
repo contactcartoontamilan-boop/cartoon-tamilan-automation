@@ -113,6 +113,19 @@ def prepare_image_posts(limit: int = 1, outdir: str | Path = "output/v14/image_p
         if not exports:
             raise ValueError("Source bundle has no platform image drafts")
 
+        v15 = os.getenv("CT_V15_VISUAL_PROFILE") == "editorial"
+        if v15:
+            from ct_v14_episode_cards import episode_labels
+            from ct_v15_editorial import story_caption
+            from ct_v14_open_generative_ai import supports_chapter
+            series, badge = episode_labels(story)
+            chapter = ""
+            if supports_chapter(story_url):
+                try:
+                    from ct_v14_hourly_media import _chapter_text
+                    chapter = _chapter_text(story_url)
+                except (OSError,ValueError,RuntimeError):
+                    pass  # Never invent plot details when source extraction fails.
         for platform, draft in exports.items():
             variant = PLATFORM_IMAGE.get(platform)
             if variant not in SIZES:
@@ -129,6 +142,9 @@ def prepare_image_posts(limit: int = 1, outdir: str | Path = "output/v14/image_p
                 if opened.format != "JPEG" or opened.size != SIZES[variant]:
                     raise ValueError("Invalid JPEG dimensions/format for " + platform)
             caption = draft.get("caption", "")
+            if v15:
+                caption = story_caption(series,story.get("title"),story.get("episode_number"),
+                                        story_url,chapter=chapter,platform=platform)
             if not isinstance(caption, str) or not caption.strip():
                 raise ValueError("Missing caption for " + platform)
             posts.append({

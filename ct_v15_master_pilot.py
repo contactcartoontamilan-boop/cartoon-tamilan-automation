@@ -137,6 +137,7 @@ def tamil_model(live):
             return candidate.resolve()
     # A public model-file download only, not a paid inference API.
     # Keep the existing renderer's pinned revision and do not send account tokens.
+    ROOT.mkdir(parents=True,exist_ok=True)
     guard(ROOT)
     script = ("from huggingface_hub import snapshot_download; "
               "print(snapshot_download('sulabhkatiyar/indic-tiny-tts-tamil', "

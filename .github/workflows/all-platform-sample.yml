@@ -1,0 +1,17 @@
+name: All platform sample isolation
+on:
+  push:
+    branches: [feature/v14-verified-media-lifecycle]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m py_compile .github/tools/all_platform_sample.py
+      - run: python3 .github/tools/all_platform_sample.py --self-test

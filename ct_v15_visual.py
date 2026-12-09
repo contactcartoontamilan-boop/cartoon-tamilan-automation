@@ -132,6 +132,32 @@ def block(value, paths, max_width, max_height, start, max_lines, *, color="white
             return layer.crop(bbox), pts, len(lines)
     raise ValueError("Text cannot fit safe area; use shorter source-grounded headline")
 
+def cover_title_band(art):
+    """Conservative detection of an already-lettered, dark lower-third banner.
+    This is an image heuristic, not OCR or semantic proof.
+    """
+    grey=art.convert("L").resize((256,144))
+    if art.width/art.height<1.3:return False
+    for y in range(78,123,2):
+        slab=grey.crop((12,y,244,min(144,y+14)))
+        hist=slab.histogram()
+        count=slab.width*slab.height
+        dark=sum(hist[:74])/count
+        bright=sum(hist[190:])/count
+        above=grey.crop((12,max(0,y-20),244,y))
+        prior=sum(above.histogram()[:74])/(above.width*above.height)
+        if dark>.52 and .025<bright<.32 and dark-prior>.16:
+            return True
+    return False
+
+def display_story_title(art,title):
+    # Retain the embedded series title and show just the actual episode label
+    # for a strongly detected pre-lettered wide cover.
+    m=re.search(r"(?:எபிசோடு|எபிசோட்|அத்தியாயம்|Episode)\s*[:#]?\s*\d+",title,re.I)
+    if m and cover_title_band(art):
+        return m.group(0),True
+    return title,False
+
 def render_artwork(source, title, target, size, *, hint="", label="ORIGINAL TAMIL STORY",
                    footer="CartoonTamilan.in", focus=(.5,.42), seed="", news=False):
     require_tamil_shaping()
@@ -144,6 +170,8 @@ def render_artwork(source, title, target, size, *, hint="", label="ORIGINAL TAMI
         with Image.open(source) as opened:
             art=ImageOps.exif_transpose(opened).convert("RGB")
     key=theme_for(title, hint)
+    original_title=title
+    title,prelettered=display_story_title(art,title) if not news else (title,False)
     ink,accent,serif=THEMES[key]
     paths=faces(serif)
     compact=h<w
@@ -161,9 +189,9 @@ def render_artwork(source, title, target, size, *, hint="", label="ORIGINAL TAMI
         hero_h=h
     # Contain foreground: protect existing faces, no blind crop.
     sharp=ImageOps.contain(art,(w,hero_h),Image.Resampling.LANCZOS)
-    top=max(0,(hero_h-sharp.height)//2)
+    top=max(0,round((hero_h-sharp.height)*.17))
     base.paste(sharp,((w-sharp.width)//2,top))
-    panel_top=round(h*(.48 if compact else .56 if tall else .59))
+    panel_top=round(h*(.56 if prelettered and not compact else .48 if compact else .56 if tall else .59))
     fade=Image.new("RGBA",(w,h))
     d=ImageDraw.Draw(fade)
     rgb=tuple(bytes.fromhex(ink.lstrip("#")))
@@ -201,6 +229,7 @@ def render_artwork(source, title, target, size, *, hint="", label="ORIGINAL TAMI
     path.parent.mkdir(parents=True,exist_ok=True)
     base.convert("RGB").save(path,"JPEG",quality=94,subsampling=0)
     return {"file":str(path),"size":[w,h],"title_lines":rows,"title_font_size":pts,
+            "prelettered_cover_heuristic":prelettered,"source_title":original_title,
             "style":key,"layout":variant,"art_source":str(source) if not isinstance(source,Image.Image) else "in_memory",
             "glyph_coverage_checked":True,"artwork_contained_without_face_crop":True,
             "source_text_free_not_automatically_verified":True,

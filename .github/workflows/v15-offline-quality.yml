@@ -26,6 +26,7 @@ jobs:
           bash -n ct_v20_translation_install.sh
           python3 ct_v20_local_translation.py --self-test
           python3 ct_v20_youtube_recovery.py --self-test
+          python3 ct_v20_audience_collect.py --self-test
       - name: Source-grounded Tamil editorial tests
         run: |
           python3 ct_v15_editorial.py

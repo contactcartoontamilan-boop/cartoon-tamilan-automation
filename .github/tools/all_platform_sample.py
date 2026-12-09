@@ -152,6 +152,11 @@ def run():
                 spec=spec_from_file_location("ct_v22_official_visuals",hd)
                 approved=module_from_spec(spec);spec.loader.exec_module(approved)
                 sys.modules["ct_v22_official_visuals"]=approved
+            motion=BASE/"studio-news-motion-reviewed.py"
+            if motion.is_file():
+                spec=spec_from_file_location("ct_v15_news_motion",motion)
+                mod=module_from_spec(spec);spec.loader.exec_module(mod)
+                sys.modules["ct_v15_news_motion"]=mod
             from ct_v22_official_visuals import official_records,POSTER,OTHER
             from ct_v15_tamil_news import script
             from ct_v14_news_media import render_bulletin
@@ -167,19 +172,24 @@ def run():
                 try:item["tamil_script"]=script(item)
                 except (ValueError,KeyError,TypeError):continue
                 roles={r["role"] for r in official_records(item)}
-                if roles&POSTER and roles&OTHER:eligible=item;break
+                if roles&(POSTER|OTHER):eligible=item;break
             if eligible is None:report["outputs"]["news_sample"]={"status":"hold_no_approved_official_assets"}
             else:
                 from ct_v22_official_visuals import official_plan,permitted_photos
-                plan=official_plan(permitted_photos(eligible,[]))
+                photos=permitted_photos(eligible,[],poster_only=True)
+                try:plan=official_plan(photos)
+                except SourcePhotoUnavailable:plan=photos[:1]
                 spec=spec_from_file_location("sample_v30",BASE/"studio-v30.py")
                 studio=module_from_spec(spec);spec.loader.exec_module(studio)
                 report["outputs"]["news_poster"]=studio.render(eligible,plan,folder/"news-poster")
-                print("OFFICIAL_NEWS_REEL_RENDER",flush=True)
-                (folder/"news-video").mkdir(exist_ok=True)
-                news=render_bulletin(eligible,folder/"news-video")
-                from ct_v15_creative_review import probe
-                meta=probe(news);report["outputs"]["news_reel"]={"file":str(news),"streams":[{k:s.get(k) for k in ("codec_type","codec_name","width","height")} for s in meta.get("streams",[])],"seconds":meta.get("format",{}).get("duration"),"published":False}
+                if len(plan)<2:
+                    report["outputs"]["news_reel"]={"status":"hold_additional_same_series_image"}
+                else:
+                    print("OFFICIAL_NEWS_REEL_RENDER",flush=True)
+                    (folder/"news-video").mkdir(exist_ok=True)
+                    news=render_bulletin(eligible,folder/"news-video")
+                    from ct_v15_creative_review import probe
+                    meta=probe(news);report["outputs"]["news_reel"]={"file":str(news),"streams":[{k:s.get(k) for k in ("codec_type","codec_name","width","height")} for s in meta.get("streams",[])],"seconds":meta.get("format",{}).get("duration"),"published":False}
         except Exception as e:report["errors"].append({"stage":"news_sample","type":type(e).__name__,"reason":redact_reason(e)})
         report["status"]="sample_attempt_finished"
         report["finished_at"]=utc().isoformat()

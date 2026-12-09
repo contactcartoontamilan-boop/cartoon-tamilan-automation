@@ -110,3 +110,37 @@ jobs:
               else:raise AssertionError("Unexpected scheduler accepted")
           print("ACTIVATION_REWRITE_TEST_PASS")
           PY
+      - name: Production policy and adaptive creative guards
+        run: |
+          python3 - <<'PY'
+          import json,tempfile
+          from datetime import datetime,timezone,timedelta
+          from pathlib import Path
+          from ct_v20_production_controller import cleanup_ready,launcher,current_flags
+          from ct_v20_intelligence import profile,reference_scenes
+          now=datetime.now(timezone.utc)
+          stamp=now.isoformat()
+          active={"integrated_release":"a"*40,"integrated_at":stamp}
+          audit={"commit":"a"*40,"activated_at":stamp,"scheduler_result":"returned","provider_verified_count":1,"provider_checked_at":stamp}
+          evidence={"commit":"a"*40,"activated_at":stamp,"status":"finished","mode":"preview","checks":{"verified_for_cleanup":1},"observed_at":stamp}
+          assert cleanup_ready(active,audit,evidence)
+          assert not cleanup_ready(active,dict(audit,provider_verified_count=0),evidence)
+          assert not cleanup_ready(active,audit,dict(evidence,checks={"verified_for_cleanup":1,"held_api_error":1}))
+          assert not cleanup_ready(active,audit,dict(evidence,observed_at=(now-timedelta(days=2)).isoformat()))
+          flags={"ENABLE_AI_MEDIA_API":"false","CT_V15_VERIFIED_CLEANUP":"true","CT_V15_VERIFIED_CLEANUP_APPLY":"false"}
+          assert current_flags(("os.environ.update("+repr(flags)+")").encode())==flags
+          compile(launcher(flags),"scheduler-wrapper","exec")
+          with tempfile.TemporaryDirectory() as d:
+              root=Path(d)
+              (root/"output").mkdir()
+              assert profile("youtube_short",root)["target_seconds"]==75
+              assert reference_scenes({"parent_url":"series"},["Aadhavan"],{},root)=={}
+              trial={"platform":"youtube_short","content_type":"story","randomized_assignment_verified":True,"source_reference":"synthetic-test","observed_at":stamp,"variants":[{"seconds":60,"views":2000,"completed_views":1400},{"seconds":75,"views":2000,"completed_views":500}]}
+              p=root/"output/v20_controlled_duration_experiments.json"
+              p.write_text(json.dumps({"status":"observed_data","rows":[trial]}))
+              assert profile("youtube_short",root)["target_seconds"]==60
+              trial["randomized_assignment_verified"]=False
+              p.write_text(json.dumps({"status":"observed_data","rows":[trial]}))
+              assert profile("youtube_short",root)["target_seconds"]==75
+          print("PRODUCTION_POLICY_AND_CREATIVE_GUARDS_PASS")
+          PY

@@ -99,6 +99,21 @@ def _publish_one(row, media, journal):
         if prior and prior[0]=="processing" and prior[1]:
             return publish_verified_video(item, confirm=CONFIRMATION, journal=journal,
                                           expected_remote_id=prior[1])
+    # A successful upload can outlive a failed news database transaction.
+    # Reuse the exact durable journal claim before rendering or sending again.
+    prior = None
+    if journal is not None and Path(journal).is_file():
+        with closing(sqlite3.connect(Path(journal).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as receipts:
+            prior = receipts.execute(
+                "SELECT status,remote_id FROM deliveries WHERE platform=? AND draft_id=? AND story_url=?",
+                (item["platform"],item["id"],link)).fetchone()
+    if prior and prior[0] in {"published","processing"} and prior[1]:
+        saved = row.get("remote_id")
+        if saved and str(saved)!=str(prior[1]):
+            return {"status":"needs_reconciliation","published":False,"error":"Conflicting saved remote IDs"}
+        if prior[0]=="published":
+            return {"status":"already_attempted","published":True,"remote_id":str(prior[1])}
+        return publish_verified_video(item,confirm=CONFIRMATION,journal=journal,expected_remote_id=str(prior[1]))
     if row["prior_status"] == "processing":
         return publish_verified_video(item, confirm=CONFIRMATION, journal=journal,
                                       expected_remote_id=row["remote_id"] or "")
@@ -183,15 +198,23 @@ def _deliver_job(db, row, now, media, journal):
                    "WHERE platform=? AND source_link=?",
                    (state, next_at, now.isoformat(), remote, reason, row["platform"], row["source_link"]))
         if evidence and remote and state in {"published", "processing"}:
-            # Original graphics have no source hostname. Store an explicit empty
-            # hostname rather than SQL NULL; metadata failure must not undo a receipt.
-            try:
-                db.execute("INSERT OR REPLACE INTO post_media(source_link,platform,remote_id,format,photo_origin,photo_host,music_mood) VALUES (?,?,?,?,?,?,?)",
-                           (row["source_link"], row["platform"], remote, evidence["format"], evidence["photo_origin"],
-                            evidence.get("photo_host") or "", evidence["music_mood"]))
-            except (sqlite3.IntegrityError, KeyError, TypeError):
-                db.execute("UPDATE jobs SET reason='published_media_metadata_hold' WHERE platform=? AND source_link=?",
-                           (row["platform"],row["source_link"]))
+            # Original graphics have no external hostname. The historical
+            # post_media schema is NOT NULL; an empty string represents no host.
+            # Optional metadata failure must never undo a durable upload state.
+            origin=evidence.get("photo_origin")
+            host=evidence.get("photo_host")
+            if origin=="original_editorial_graphic" and host is None:
+                host=""
+            fields=(evidence.get("format"),origin,host,evidence.get("music_mood"))
+            if all(isinstance(v,str) for v in fields):
+                db.execute("SAVEPOINT news_media_evidence")
+                try:
+                    db.execute("INSERT OR REPLACE INTO post_media VALUES (?,?,?,?,?,?,?)",
+                               (row["source_link"],row["platform"],remote,*fields))
+                except sqlite3.IntegrityError:
+                    db.execute("ROLLBACK TO news_media_evidence")
+                finally:
+                    db.execute("RELEASE news_media_evidence")
         if row["platform"] == "youtube_short" and state == "preflight_wait" and reason == YOUTUBE_INVALID_GRANT:
             db.execute("INSERT OR REPLACE INTO pauses VALUES (?,?)", (row["platform"], next_at))
     return state

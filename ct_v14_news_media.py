@@ -18,7 +18,8 @@ from ct_v14_news_photos import source_photo
 
 EDITORIAL = os.getenv("CT_V15_VISUAL_PROFILE") == "editorial"
 MOTION = os.getenv("CT_V15_NEWS_MOTION", "").lower() == "true"
-FORMAT = "source-motion-four-v15" if MOTION else "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
+TAMIL_NEWS = MOTION and os.getenv("CT_V15_TAMIL_NEWS", "").lower() == "true"
+FORMAT = "source-motion-tamil-voice-v15" if TAMIL_NEWS else "source-motion-four-v15" if MOTION else "source-photo-editorial-v15" if EDITORIAL else "source-photo-instrumental-v1"
 
 BEATS = {"anime": ("அனிமே", "AnimeNews"), "donghua": ("டோங்ஹுவா", "DonghuaNews"),
          "animation": ("அனிமேஷன்", "AnimationNews")}
@@ -44,6 +45,10 @@ def bulletin_text(item, *, photo_credit=""):
                f"{beat} செய்தி · {label}\n{headline}\n\n"
                f"அதிகாரப்பூர்வ மூலம் · {item['source']}\n{credit_line}{item['source_link']}\n\n"
                f"#CartoonTamilan #{tag} #தமிழ்")
+    if TAMIL_NEWS:
+        from ct_v15_tamil_news import script
+        news = script(item)
+        caption = "\n\n".join([news["heading"], *news["facts"], "அதிகாரப்பூர்வ மூலம்: "+news["source"], credit_line+news["source_link"], "மேலும் செய்திகளுக்கு CartoonTamilan.in", "#CartoonTamilan #TamilNews #"+tag+" #தமிழ்"])
     return beat, label, caption
 
 
@@ -115,6 +120,9 @@ def _card(item, photo, target):
 
 def render_bulletin(item, folder):
     item = dict(item)
+    if TAMIL_NEWS:
+        from ct_v15_tamil_news import script
+        item["tamil_script"] = script(item)
     folder = Path(folder) / FORMAT
     folder.mkdir(parents=True, exist_ok=True)
     movie = folder / "bulletin.mp4"
@@ -129,6 +137,7 @@ def render_bulletin(item, folder):
                 cached = {}
             if (isinstance(cached, dict) and cached.get("format") == FORMAT
                     and cached.get("source_link") == item["source_link"]
+                    and (not TAMIL_NEWS or cached.get("headline") == item["headline"])
                     and movie.stat().st_size > 0 and cover.stat().st_size > 0):
                 return movie
         supplied = item.get("photo_candidates") or []
@@ -153,11 +162,20 @@ def render_bulletin(item, folder):
                 if proof:
                     candidate.replace(work/"instrumental.wav")
                     music_proof = proof
+            boundaries = None
+            if TAMIL_NEWS:
+                if os.getenv("CT_V14_REEL_VOICE", "indic_tiny").strip().lower() != "indic_tiny":
+                    raise ValueError("Narrated news requires local Tamil neural voice")
+                from ct_v14_hourly_media import _voice_timeline
+                _, boundaries = _voice_timeline(item["tamil_script"]["cues"], 90, work, work, short=False)
+                seconds = boundaries[-1]/24
+                if not 8 <= seconds <= 90:
+                    raise ValueError("Narrated news duration outside 8–90 seconds")
             target = work/"bulletin.mp4"
             if MOTION:
                 from ct_v15_news_motion import motion_bulletin
                 beat, label, _ = bulletin_text(item)
-                provenance = motion_bulletin(dict(item,motion_beat=beat,motion_label=label),photos,work,seconds)
+                provenance = motion_bulletin(dict(item,motion_beat=beat,motion_label=label),photos,work,seconds,narration_boundaries=boundaries)
             else:
                 subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-loop", "1", "-framerate", "24",
                             "-i", str(work/"cover.jpg"), "-i", str(work/"instrumental.wav"),
@@ -173,6 +191,8 @@ def render_bulletin(item, folder):
                       "photo_credit": source.get("credit") or item["source"], "audio": "instrumental_only",
                       "music_mood": mood, "seconds": round(seconds,2),
                       "cover_sha256": hashlib.sha256((work/"cover.jpg").read_bytes()).hexdigest()}
+            if TAMIL_NEWS:
+                record.update(audio="tamil_narration_with_music",headline=item["headline"],tamil_script=item["tamil_script"],narration_boundaries=boundaries)
             if MOTION:
                 record.update(slides=provenance,slide_count=4,licensed_photo_count=len(photos),motion_text=True,music_provenance=music_proof)
                 if not photos:

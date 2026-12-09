@@ -12,6 +12,34 @@ MONTH = "|".join(MONTHS)
 LANGUAGES = {"tamil":"தமிழ்","hindi":"இந்தி","english":"ஆங்கிலம்","telugu":"தெலுங்கு",
              "malayalam":"மலையாளம்","kannada":"கன்னடம்","french":"பிரெஞ்சு","japanese":"ஜப்பானியம்"}
 
+class UnsupportedHeadline(ValueError):
+    """Editorial hold, not a transient renderer failure."""
+
+def international_headline(headline):
+    # Preserve the official English title when supplied by the Chinese studio.
+    match=re.fullmatch(r"EP([1-9]\d{0,3})\s+Preview\s+预告\s*\|\s*(?:MULTI SUB\s+)?《[^》]+》\s*([A-Za-z0-9][^|]{1,160}?)\s*\|\s*腾讯视频\s*[-–]\s*动漫(?:\s*\|\s*MULTI SUB)?",headline,re.I)
+    if match:
+        number,title=match.groups()
+        title=clean(title)
+        return title,f"{title} — எபிசோடு {number} முன்னோட்டம்",f"எபிசோடு {number} முன்னோட்டம் வெளியாகியுள்ளது.","முழு எபிசோடின் வெளியீட்டுத் தேதி மற்றும் தமிழ் டப்பிங் பற்றி இந்த அறிவிப்பில் தகவல் இல்லை.",None
+    # Explicitly reviewed title alias; do not assume other Japanese titles.
+    match=re.fullmatch(r"『#?薬屋のひとりごと』\s*第([1-9]\d?)期好評放送＆配信中[✨！!。 ]*",headline)
+    if match:
+        number=match.group(1)
+        title="The Apothecary Diaries"
+        return title,f"{title} — சீசன் {number}",f"சீசன் {number} ஒளிபரப்பிலும் இணைய ஒளிபரப்பிலும் இருப்பதாக அந்த அறிவிப்பு தெரிவிக்கிறது.","இந்தியாவில் கிடைக்கும் தளம் மற்றும் தமிழ் டப்பிங் விவரங்கள் குறிப்பிடப்படவில்லை.",None
+    # DLC is a video-game add-on, never an anime season or full game release.
+    match=re.fullmatch(rf"(.+?) Expansion Pass Wave ([1-9]\d?) DLC Launches ({MONTH}) (\d{{1,2}})(?:,? (\d{{4}}))?[.!]?",headline,re.I)
+    if match:
+        title,wave,month,day,year=match.groups()
+        month=month.title()
+        date(int(year) if year else 2000,list(MONTHS).index(month)+1,int(day))
+        release=f"{int(day)} {MONTHS[month]}"+(f" {year}" if year else "")
+        detail="இது வீடியோ கேமின் கூடுதல் உள்ளடக்கம்; அனிமே சீசன் அறிவிப்பு அல்ல."
+        if not year:detail+=" வெளியீட்டு ஆண்டு குறிப்பிடப்படவில்லை."
+        return title,f"{title} — கேம் DLC {wave}",f"Expansion Pass தொகுப்பின் {wave} ஆம் கட்ட கூடுதல் உள்ளடக்கத்தின் அறிவிக்கப்பட்ட வெளியீட்டுத் தேதி {release}.",detail,release
+    return None
+
 def script(item, today=None):
     headline=clean(item["headline"])
     source=clean(item["source"])
@@ -32,7 +60,10 @@ def script(item, today=None):
     season_date=re.fullmatch(
         rf"(.+?) Season ([1-9]\d?) (?:Premieres|Will Premiere|Debuts) on ({MONTH}) (\d{{1,2}})(?:,? (\d{{4}}))?[.!]?",headline,re.I)
     release=None
-    if season_date:
+    international=international_headline(headline)
+    if international:
+        title,heading,fact,detail,release=international
+    elif season_date:
         title,number,month,day,year=season_date.groups()
         month=month.title()
         date(int(year) if year else 2000,list(MONTHS).index(month)+1,int(day))
@@ -79,9 +110,9 @@ def script(item, today=None):
         fact=f"புதிய {kind} வெளியாகியுள்ளது."
         detail="முழு வெளியீட்டுத் தேதி இந்தத் தலைப்பில் குறிப்பிடப்படவில்லை."
     else:
-        raise ValueError("Tamil translation or article fact extraction not supported for this headline")
+        raise UnsupportedHeadline("Tamil translation or article fact extraction not supported for this headline")
     if not clean(title) or re.search(r"\b(rumou?r|leak|might|could|reportedly|speculation|unconfirmed)\b",headline,re.I):
-        raise ValueError("Unconfirmed source headline")
+        raise UnsupportedHeadline("Unconfirmed source headline")
     cues=[heading+".",fact,detail,"மேலும் தகவல்களுக்கு கார்ட்டூன் தமிழன் இணையதளத்தைப் பாருங்கள்."]
     return {"heading":heading,"title":title,"facts":[fact,detail],"release_date":release,
             "source":source,"source_link":item["source_link"],"cues":cues,
@@ -101,4 +132,13 @@ if __name__=="__main__":
     try:script(dict(base,headline="Example might premiere next year"))
     except ValueError:pass
     else:raise AssertionError("Unverified claim allowed")
+    rows=[
+        ("EP10 Preview 预告 | 《混在末日，独自成仙》 A New Way for Sanctification | 腾讯视频 - 动漫 | MULTI SUB","எபிசோடு 10",None),
+        ("EP46 Preview 预告 | MULTI SUB 《顾长歌：我！天命大反派》 The Heavenly Fate Villain | 腾讯视频 - 动漫","எபிசோடு 46",None),
+        ("『#薬屋のひとりごと』第3期好評放送＆配信中✨","சீசன் 3",None),
+        ("Fire Emblem: Fortune’s Weave Expansion Pass Wave 2 DLC Launches December 16","கேம் DLC 2","16 டிசம்பர்"),
+    ]
+    for headline,expected,release in rows:
+        q=script(dict(base,headline=headline))
+        assert expected in q["heading"] and q["release_date"]==release
     print("TAMIL_NEWS_RULE_TEST_PASS")

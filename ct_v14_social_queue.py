@@ -17,6 +17,7 @@ from pathlib import Path
 from PIL import Image
 
 from ctos.creative import SIZES
+from ct_v15_editorial import video_title
 from ctos.platforms import PLATFORM_IMAGE
 from v12_story_reader import owned_story_url
 
@@ -216,12 +217,9 @@ def prepare_social_queue(outdir: str | Path = "output/v14/image_posts",
                 "story_title": media.get("story_title") or variants.get("title") or "",
                 "series_title": media.get("series_title") or media.get("story_title") or "",
                 "episode_number": media.get("episode_number"),
-                "youtube_title": (
-                    f"{media.get('series_title') or media.get('story_title') or 'CartoonTamilan'}"
-                    + (f" Episode {media.get('episode_number')}" if media.get("episode_number") else "")
-                    + (": " + str(media.get("story_title")) if media.get("story_title") else "")
-                    + (" | Full Tamil Episode" if platform == "youtube_full_episode" else " #Shorts")
-                )[:100],
+                "youtube_title": video_title(
+                    media.get("series_title"), media.get("story_title"),
+                    media.get("episode_number"), short=platform == "youtube_short"),
                 "cover_image_file": cover["file"] if cover else None,
                 "video_file": video_file,
                 "voice_file": (media.get("youtube_full_episode_voice_file")

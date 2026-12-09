@@ -162,6 +162,16 @@ print("NARRATED_NEWS_TECHNICAL_SMOKE_PASS")
                 local_patch.write_bytes(subprocess.check_output(["git","-C",str(live),"diff","--binary","HEAD","--",filename],timeout=30))
                 if not local_patch.stat().st_size:
                     outcomes[filename]="empty";continue
+                if filename=="ct_v14_scheduler.py":
+                    # Exact reconciliation of the four-line Oracle disk guard.
+                    # Only accept if removing precisely that block reconstructs
+                    # the original HEAD bytes, and both candidate guards remain.
+                    from ct_v15_migration_guard import scheduler_guard_reconciled
+                    original=subprocess.check_output(["git","-C",str(live),"show","HEAD:"+filename],timeout=30)
+                    if scheduler_guard_reconciled(original,(live/filename).read_bytes(),(dest/filename).read_bytes()):
+                        outcomes[filename]="known_disk_guard_preserved"
+                        save()
+                        continue
                 reverse=subprocess.run(["git","-C",str(dest),"apply","--reverse","--check",str(local_patch)],
                     capture_output=True,timeout=60)
                 if reverse.returncode==0:

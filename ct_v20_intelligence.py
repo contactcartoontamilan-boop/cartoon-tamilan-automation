@@ -40,9 +40,72 @@ def normalize_news(value):
         value=value.replace(a,b)
     return value
 
-def profile(platform):
+def profile(platform,root=None):
     if platform not in PROFILES:raise ValueError("Unknown platform")
-    return dict(PROFILES[platform])
+    result=dict(PROFILES[platform])
+    # Change duration only for a well-supported controlled experiment of the
+    # same platform and story format. Never change full chapter narration.
+    if platform!="youtube_short":return result
+    root=Path(root or Path.cwd())
+    data=read(root/"output/v20_controlled_duration_experiments.json",{})
+    if not isinstance(data,dict) or data.get("status")!="observed_data":return result
+    rows=data.get("rows",[])
+    if not isinstance(rows,list):return result
+    for trial in rows[:100]:
+        if not isinstance(trial,dict) or trial.get("platform")!=platform or trial.get("content_type")!="story":continue
+        if trial.get("randomized_assignment_verified") is not True or not trial.get("source_reference"):continue
+        try:
+            t=datetime.fromisoformat(trial["observed_at"])
+            if not timedelta(0)<=datetime.now(timezone.utc)-t<=timedelta(days=14):continue
+            variants=trial["variants"]
+            if len(variants)!=2:continue
+            a,b=variants
+            if any(type(v.get("seconds")) is not int or not 60<=v["seconds"]<=90 for v in variants):continue
+            if a["seconds"]==b["seconds"]:continue
+            if any(type(v.get("views")) is not int or type(v.get("completed_views")) is not int or not 0<=v["completed_views"]<=v["views"] or v["views"]<1000 for v in variants):continue
+            win,lose=sorted(variants,key=lambda v:v["completed_views"]/v["views"],reverse=True)
+            if wilson(win["completed_views"],win["views"])[0]>wilson(lose["completed_views"],lose["views"])[1]:
+                result.update(target_seconds=win["seconds"],duration_policy="controlled_completion_experiment")
+                break
+        except (KeyError,TypeError,ValueError,OverflowError):continue
+    return result
+
+def reference_scenes(story,cues,existing,root=None):
+    """Use only registered, permission-marked portraits for exact name mentions.
+    A portrait is a continuity cutaway, not evidence of a depicted plot event.
+    Existing scene-specific artwork always wins.
+    """
+    root=Path(root or Path.cwd()).resolve()
+    result=dict(existing or {})
+    data=read(root/"data/v20_character_registry.json",{})
+    if not isinstance(data,dict):return result
+    key=story.get("parent_url")
+    if not isinstance(key,str) or not key:return result
+    characters=data.get(key,[])
+    if not isinstance(characters,list):return result
+    valid=[]
+    for row in characters[:100]:
+        if not isinstance(row,dict) or row.get("use_for_story_media") is not True or not row.get("permission_reference"):continue
+        if not all(isinstance(row.get(k),str) and row[k].strip() for k in ("name","appearance","costume")):continue
+        try:
+            p=(root/row["reference_file"]).resolve(strict=True)
+            if not p.is_relative_to(root) or not p.is_file() or p.suffix.lower() not in {".png",".jpg",".jpeg",".webp"} or p.stat().st_size>20*1024*1024:continue
+            if not p.is_relative_to(root/"data"/"character-references"):continue
+            if hashlib.sha256(p.read_bytes()).hexdigest()!=row["sha256"]:continue
+            from PIL import Image
+            with Image.open(p) as im:
+                if min(im.size)<256 or max(im.size)>4096:continue
+                im.verify()
+            valid.append((row["name"],p))
+        except (OSError,KeyError,TypeError,ValueError,ImportError):continue
+    # Exact name matching, at most once per character per episode.
+    used=set()
+    for i,cue in enumerate(cues,1):
+        if i in result:continue
+        matches=[(name,p) for name,p in valid if re.search(r"(?<!\w)"+re.escape(name)+r"(?!\w)",cue) and name not in used]
+        if len(matches)==1:
+            name,p=matches[0];result[i]=p;used.add(name)
+    return result
 
 def read(path,default,max_bytes=4*1024*1024):
     try:
